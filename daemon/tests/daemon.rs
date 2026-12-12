@@ -1654,3 +1654,46 @@ fn pick_file_asks_the_portal_from_a_process_it_accepts() {
     assert_eq!(closed["error"], "cancelled", "{closed}");
     assert_eq!(portal.next_call().title, "Choose key file");
 }
+
+/// What was used since the unlock is at the top of a search for nothing, the latest first, so
+/// the entry whose user name was just copied is there for its password without a new search.
+/// A lock forgets it; how often each entry was used is kept on disk and comes after.
+#[test]
+fn entries_used_since_the_unlock_come_first() {
+    let env = Env::new();
+    let mut serve = env.command(&["serve"]);
+    let _fake = env.fake_tools(&mut serve);
+    let _daemon = env.serve_with(serve);
+    let mut conn = env.connect();
+    let db = env.db_copy();
+    assert_eq!(unlock(&mut conn, &db, Some("2468"))["ok"], true);
+    let titles = |conn: &mut Conn| -> Vec<String> {
+        let found = conn.request("search", json!({"query": ""}));
+        found["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["title"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let act = |conn: &mut Conn, query: &str, action: &str| {
+        let entry = entry_id(conn, query);
+        assert_eq!(conn.request("act", json!({"entry": entry, "action": action}))["ok"], true);
+    };
+
+    // Jira is used more often than Gitea, so it ranks first over time...
+    for _ in 0..3 {
+        act(&mut conn, "jira", "copyUsername");
+    }
+    act(&mut conn, "gitea", "copyUsername");
+    assert_eq!(titles(&mut conn), ["Gitea home server", "Jira"]);
+    act(&mut conn, "bank", "copyPassword");
+    assert_eq!(titles(&mut conn), ["Bank", "Gitea home server", "Jira"]);
+
+    // ...and after a lock, which forgets this session, the order is by use again.
+    assert_eq!(conn.request("lock", json!({"reason": "screen"}))["ok"], true);
+    assert_eq!(conn.request("quickUnlock", json!({"pin": "2468"}))["ok"], true);
+    assert_eq!(titles(&mut conn)[0], "Jira");
+    act(&mut conn, "gitea", "copyPassword");
+    assert_eq!(titles(&mut conn)[0], "Gitea home server");
+}

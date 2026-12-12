@@ -213,7 +213,7 @@ impl Searcher {
     ) -> (Vec<usize>, usize) {
         let query = Query::parse(query);
         if query.is_empty() {
-            return recently_used(index, usage, limit, recent, now);
+            return recently_used(index, &[], usage, limit, recent, now);
         }
         self.begin(index);
         self.score(&query, index, 0, usage, now, || false);
@@ -222,23 +222,34 @@ impl Searcher {
     }
 }
 
-/// The entries of `index` that were used, the ones used most and latest first: what a search
-/// for nothing shows. Returns at most `recent` (and `limit`) of them and how many there are.
+/// The entries of `index` that were used: what a search for nothing shows. First the ones in
+/// `session` (used since the unlock, the latest first) in that order, then the others used
+/// most and latest first. Returns at most `recent` (and `limit`) of them and how many there
+/// are.
 pub fn recently_used(
     index: &[IndexedEntry],
+    session: &[String],
     usage: &Usage,
     limit: usize,
     recent: usize,
     now: i64,
 ) -> (Vec<usize>, usize) {
-    let mut used: Vec<(usize, u32, i64)> = index
-        .iter()
-        .enumerate()
-        .filter_map(|(i, e)| usage.get(&e.uuid).map(|u| (i, frecency(Some(u), now), u.1)))
-        .collect();
+    let latest: HashMap<&str, usize> =
+        session.iter().enumerate().rev().map(|(rank, uuid)| (uuid.as_str(), rank)).collect();
+    let mut first: Vec<(usize, usize)> = Vec::new();
+    let mut used: Vec<(usize, u32, i64)> = Vec::new();
+    for (i, e) in index.iter().enumerate() {
+        if let Some(&rank) = latest.get(e.uuid.as_str()) {
+            first.push((rank, i));
+        } else if let Some(u) = usage.get(&e.uuid) {
+            used.push((i, frecency(Some(u), now), u.1));
+        }
+    }
+    first.sort_unstable();
     used.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
-    let total = used.len();
-    (used.into_iter().take(recent.min(limit)).map(|(i, ..)| i).collect(), total)
+    let total = first.len() + used.len();
+    let hits = first.into_iter().map(|(_, i)| i).chain(used.into_iter().map(|(i, ..)| i));
+    (hits.take(recent.min(limit)).collect(), total)
 }
 
 #[cfg(test)]
@@ -279,6 +290,35 @@ mod tests {
         let index = index();
         let (hits, _) = Searcher::default().search(&index, query, usage, 50, 8, 1_000_000);
         hits.into_iter().map(|i| index[i].title.clone()).collect()
+    }
+
+    fn recent(session: &[&str], usage: &Usage, recent: usize) -> Vec<String> {
+        let index = index();
+        let session: Vec<String> = session.iter().map(|s| s.to_string()).collect();
+        let (hits, _) = recently_used(&index, &session, usage, 50, recent, 1_000_000);
+        hits.into_iter().map(|i| index[i].title.clone()).collect()
+    }
+
+    /// What was used since the unlock comes first, the latest at the top, even before an
+    /// entry used far more often; the rest follow by frecency, each entry once.
+    #[test]
+    fn entries_used_this_session_come_first() {
+        let usage: Usage = [
+            ("Bank".into(), (40, 1_000_000)),
+            ("Jira".into(), (1, 999_000)),
+            ("GitHub".into(), (3, 999_990)),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(recent(&[], &usage, 8), ["Bank", "GitHub", "Jira"]);
+        assert_eq!(recent(&["Jira"], &usage, 8), ["Jira", "Bank", "GitHub"]);
+        // Never used before this session, and gone from the database: neither is a problem.
+        assert_eq!(
+            recent(&["Gitea home server", "gone", "Jira"], &usage, 8),
+            ["Gitea home server", "Jira", "Bank", "GitHub"]
+        );
+        assert_eq!(recent(&["Jira", "GitHub"], &usage, 2), ["Jira", "GitHub"]);
+        assert!(recent(&["Jira"], &usage, 0).is_empty());
     }
 
     /// A search leaves none of the texts it went through in the `Searcher`: not the note it

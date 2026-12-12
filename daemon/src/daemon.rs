@@ -82,8 +82,16 @@ pub struct Core {
     lock_reason: Option<LockReason>,
     last_activity: Instant,
     store: Store,
+    /// The UUIDs of the entries used since the database was unlocked, the latest first, at
+    /// most [`MAX_SESSION`]. A search for nothing puts them before the ones used often over
+    /// time, so the entry whose username was just copied is still at hand for its password.
+    /// Kept in memory only, and dropped by every lock.
+    session: Vec<String>,
     watcher: Option<watch::Watcher>,
 }
+
+/// As many as `recentCount` can ask for.
+const MAX_SESSION: usize = 50;
 
 /// A key derivation that runs longer than this is killed. Legitimate derivations take a second
 /// or two; the header check in `vault` already refuses absurd parameters, so this is the
@@ -190,6 +198,7 @@ impl Core {
     /// result would otherwise reopen the database after this lock.
     fn lock(&mut self, reason: LockReason) -> bool {
         self.watcher = None;
+        self.session.clear();
         self.epoch += 1;
         self.epoch_tx.send_replace(self.epoch);
         if reason.wipes_quick_unlock() {
@@ -405,6 +414,7 @@ impl Daemon {
                 lock_reason: None,
                 last_activity: Instant::now(),
                 store: Store::load(state_dir),
+                session: Vec::new(),
                 watcher: None,
             }),
             events,
@@ -751,12 +761,13 @@ impl Daemon {
         let query = Query::parse(&query);
         let limit = a.limit.unwrap_or(50).clamp(1, 500);
         use std::sync::atomic::Ordering;
-        let (index, usage, recent, epoch) = {
+        let (index, usage, session, recent, epoch) = {
             let mut core = self.core();
             let core = &mut *core;
             let Some(open) = &core.open else { return Err(ApiError::locked()) };
             let usage = core.store.usage(&open.path).cloned().unwrap_or_default();
-            let taken = (open.index.entries(), usage, core.settings.recent_count, core.epoch);
+            let session = if query.is_empty() { core.session.clone() } else { Vec::new() };
+            let taken = (open.index.entries(), usage, session, core.settings.recent_count, core.epoch);
             // Asking counts as use, whether or not the search gets to its end.
             core.touch();
             taken
@@ -767,7 +778,7 @@ impl Daemon {
         let _inflight = self.inflight.hold();
         let now = unix_now();
         let (hits, total) = if query.is_empty() {
-            search::recently_used(&index, &usage, limit, recent, now)
+            search::recently_used(&index, &session, &usage, limit, recent, now)
         } else {
             let mut searcher = Searcher::default();
             searcher.begin(&index);
@@ -855,6 +866,7 @@ impl Daemon {
         core.store.prune_usage(&path, |uuid| open.indexed(uuid).is_some());
         core.open_stamp = Some(stamp);
         core.watcher = None;
+        core.session.clear();
         core.open = Some(open);
         core.locked = None;
         core.lock_reason = None;
@@ -1091,6 +1103,9 @@ impl Daemon {
         };
         let path = open.path.clone();
         core.store.record_use(&path, &a.entry, unix_now());
+        core.session.retain(|uuid| *uuid != a.entry);
+        core.session.insert(0, a.entry.clone());
+        core.session.truncate(MAX_SESSION);
         core.touch();
         Ok((prepared, core.epoch))
     }

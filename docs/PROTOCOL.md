@@ -97,8 +97,11 @@ A `state` event is sent right after a client connects and after every state chan
 | `touch` | — | `{}` | — |
 | `quit` | — | `{}` (the daemon locks, wipes and exits) | — |
 
-`search` with an empty query returns the most recently / frequently used entries
-(at most `recentCount` of them, possibly none). A search over a large database is done a
+`search` with an empty query returns recently used entries, at most `recentCount` of them
+and possibly none. First come the entries used since the database was unlocked, the latest
+first. The daemon keeps that list in memory only, and every lock drops it. Then come the
+entries used most often and most recently over time, from the use counts in the state file.
+An `act` that is accepted counts as a use. A search over a large database is done a
 little at a time, and other requests are answered in between: the replies to two searches
 can arrive in either order, so go by `id`. A lock that arrives while a search is under way
 ends it, and it fails with `locked`. A newer search, from any client, ends it too, and it

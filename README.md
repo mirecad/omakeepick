@@ -9,7 +9,9 @@ https://github.com/user-attachments/assets/ad275e2c-312c-4ed2-b3a7-d86c1eb85e74
 
 - **One search box** in the middle of the screen. Fuzzy full-text search over title, username,
   URL, group path, tags and notes. It ignores case and diacritics (`zilina` finds `Žilina`) and
-  ranks the entries you use often and recently first.
+  ranks the entries you use often and recently first. Before you type, it lists the entries you
+  used since the last unlock, the latest on top. Copy the username, reopen the picker, and the
+  same entry is already selected for its password.
 - **Auto-type** with KeePass sequences: `{USERNAME}{TAB}{PASSWORD}{ENTER}` by default, or the
   sequence set on the entry or its group.
 - **Copy** the username, password, URL or current TOTP code. Copied values are hidden from
@@ -139,7 +141,7 @@ The settings live on the plugin's entry in `~/.config/omarchy/shell.json`:
 | `autotypeSequence` | `{USERNAME}{TAB}{PASSWORD}{ENTER}` | default auto-type sequence |
 | `typeDelayMs` | 8 | delay between typed characters; raise it if apps drop keys |
 | `autotypeStartDelayMs` | 250 | wait before typing, so focus can return to the target window |
-| `recentCount` | 8 | recent entries shown before you type |
+| `recentCount` | 8 | recent entries shown before you type (the ones used since the unlock first) |
 | `notifyOnCopy` | true | show a notification with the countdown when something is copied |
 
 ### Auto-type syntax
