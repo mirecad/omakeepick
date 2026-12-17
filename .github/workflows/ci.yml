@@ -7,8 +7,12 @@ on:
 
 # Actions pinned by commit, as in release.yml.
 jobs:
+  # Both architectures a release binary is built for.
   daemon:
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch, 2026-10
@@ -38,19 +42,24 @@ jobs:
           plugin="$(jq -r .version manifest.json)"
           daemon="$(sed -n 's/^version = "\(.*\)"/\1/p' daemon/Cargo.toml | head -1)"
           test "$plugin" = "$daemon" || { echo "manifest.json $plugin != Cargo.toml $daemon"; exit 1; }
-      # main must pin the binary of a published release (the tag goes first, see the README).
-      # The binary itself is hashed, not the .sha256 text next to it, and its build
-      # attestation must name this repository's release workflow.
-      - name: The pinned helper binary is the released, attested one
+      # main must pin the binaries of a published release (the tag goes first, see the README),
+      # one line "<version> <arch> <sha256>" per architecture. Each binary itself is hashed, not
+      # the .sha256 text next to it, and its build attestation must name this repository's
+      # release workflow.
+      - name: The pinned helper binaries are the released, attested ones
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           plugin="$(jq -r .version manifest.json)"
-          read -r pinned sha < bin/omakeepickd.sha256
-          test "$pinned" = "$plugin" || { echo "bin/omakeepickd.sha256 pins $pinned, manifest.json is $plugin"; exit 1; }
-          mkdir -p /tmp/release && cd /tmp/release
-          gh release download "v$plugin" -R "$GITHUB_REPOSITORY" -p omakeepickd-x86_64-linux
-          released="$(sha256sum omakeepickd-x86_64-linux | cut -d' ' -f1)"
-          test "$sha" = "$released" || { echo "pinned $sha, but release v$plugin has $released"; exit 1; }
-          gh attestation verify omakeepickd-x86_64-linux -R "$GITHUB_REPOSITORY" \
-            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml"
+          mkdir -p /tmp/release
+          test "$(wc -l < bin/omakeepickd.sha256)" -eq 2 || { echo "bin/omakeepickd.sha256 must have 2 lines"; exit 1; }
+          for arch in x86_64 aarch64; do
+            read -r pinned sha < <(awk -v a="$arch" '$2 == a { print $1, $3 }' bin/omakeepickd.sha256)
+            test "$pinned" = "$plugin" || { echo "bin/omakeepickd.sha256 pins $arch $pinned, manifest.json is $plugin"; exit 1; }
+            asset="omakeepickd-$arch-linux"
+            gh release download "v$plugin" -R "$GITHUB_REPOSITORY" -p "$asset" -D /tmp/release
+            released="$(sha256sum "/tmp/release/$asset" | cut -d' ' -f1)"
+            test "$sha" = "$released" || { echo "pinned $sha, but release v$plugin has $released for $arch"; exit 1; }
+            gh attestation verify "/tmp/release/$asset" -R "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml"
+          done

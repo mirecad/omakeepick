@@ -1,25 +1,35 @@
 name: Release
 
-# Push a tag vX.Y.Z matching manifest.json and daemon/Cargo.toml, then pin the binary's
+# Push a tag vX.Y.Z matching manifest.json and daemon/Cargo.toml, then pin the binaries'
 # SHA-256 in bin/omakeepickd.sha256 (see "Releasing" in the README). The plugin's bin/install
-# downloads the binary attached here and checks it against that pin.
+# downloads the binary for its machine attached here and checks it against that pin.
 #
-# Actions are pinned by commit: this job holds a token that can publish releases, so a
-# moved tag in a third-party action must not be able to change what it does.
+# Actions are pinned by commit: these jobs hold tokens that can sign attestations and publish
+# releases, so a moved tag in a third-party action must not be able to change what it does.
 on:
   push:
     tags: ["v*"]
 
-permissions:
-  contents: write
-  # Sign and store the build provenance attestation.
-  id-token: write
-  attestations: write
-  artifact-metadata: write
+permissions: {}
 
 jobs:
-  release:
-    runs-on: ubuntu-22.04 # older glibc, so the binary runs on more systems
+  # Each binary is built, tested and attested natively on a runner of its own architecture.
+  build:
+    strategy:
+      matrix:
+        include:
+          # Ubuntu 22.04 on both: an older glibc, so the binaries run on more systems.
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      # Sign and store the build provenance attestation.
+      id-token: write
+      attestations: write
+      artifact-metadata: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Tag matches the plugin and daemon versions
@@ -28,6 +38,8 @@ jobs:
           daemon="$(sed -n 's/^version = "\(.*\)"/\1/p' daemon/Cargo.toml | head -1)"
           test "v$plugin" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != manifest $plugin"; exit 1; }
           test "$plugin" = "$daemon" || { echo "manifest.json $plugin != Cargo.toml $daemon"; exit 1; }
+      - name: Runner is ${{ matrix.arch }}
+        run: test "$(uname -m)" = "${{ matrix.arch }}"
       # The toolchain comes from daemon/rust-toolchain.toml, so the build is reproducible.
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch, 2026-10
         with:
@@ -38,17 +50,40 @@ jobs:
         working-directory: daemon
       - name: Package
         run: |
+          asset="omakeepickd-${{ matrix.arch }}-linux"
           mkdir dist
-          cp daemon/target/release/omakeepickd dist/omakeepickd-x86_64-linux
-          cd dist && sha256sum omakeepickd-x86_64-linux > omakeepickd-x86_64-linux.sha256
+          cp daemon/target/release/omakeepickd "dist/$asset"
+          cd dist && sha256sum "$asset" > "$asset.sha256"
       # Lets anyone check that the binary was built here, from this tag:
-      # gh attestation verify omakeepickd-x86_64-linux -R <owner>/<repo>
+      # gh attestation verify omakeepickd-<arch>-linux -R <owner>/<repo>
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: dist/omakeepickd-x86_64-linux
+          subject-path: dist/omakeepickd-${{ matrix.arch }}-linux
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: omakeepickd-${{ matrix.arch }}-linux
+          path: dist/
+          if-no-files-found: error
+
+  # One release with every binary, made only once all of them are built and tested.
+  release:
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Every binary matches its checksum
+        run: cd dist && ls -l && sha256sum -c omakeepickd-x86_64-linux.sha256 omakeepickd-aarch64-linux.sha256
       - uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         with:
           files: |
             dist/omakeepickd-x86_64-linux
             dist/omakeepickd-x86_64-linux.sha256
+            dist/omakeepickd-aarch64-linux
+            dist/omakeepickd-aarch64-linux.sha256
+          fail_on_unmatched_files: true
           generate_release_notes: true

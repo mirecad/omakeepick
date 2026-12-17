@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Installs omakeepickd, the plugin's helper daemon, as bin/omakeepickd next to this script.
 #
-#   bin/install           download the release binary for this plugin version and check it
-#                         against the SHA-256 pinned in bin/omakeepickd.sha256; build from
-#                         source with cargo if that is not possible
+#   bin/install           download the release binary for this plugin version and this machine
+#                         (x86_64 or aarch64) and check it against the SHA-256 pinned in
+#                         bin/omakeepickd.sha256; build from source with cargo if that is not
+#                         possible
 #   bin/install --source  always build from source (needs rust: omarchy pkg add rust)
 #
 # The shell plugin runs this by itself when the binary is missing or older than the plugin.
@@ -15,11 +16,12 @@ repo="${OMAKEEPICK_REPO:-mirecad/omakeepick}"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 version="$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "$root/manifest.json" | head -1)"
 target="$root/bin/omakeepickd"
-# "<version> <sha256>" of the release binary this commit installs. Committed after each
-# release, so a reviewed commit pins the exact binary, not just whatever the release holds.
+# One line "<version> <arch> <sha256>" per release binary this commit installs. Committed after
+# each release, so a reviewed commit pins the exact binaries, not just whatever the release holds.
 pin="$root/bin/omakeepickd.sha256"
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/omakeepick"
-asset="omakeepickd-x86_64-linux"
+arch="$(uname -m)"
+asset="omakeepickd-$arch-linux"
 
 say() { echo "omakeepick install: $*" >&2; }
 
@@ -29,12 +31,18 @@ work="$(mktemp -d "$cache/install.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
 download() {
-  [[ $(uname -m) == x86_64 ]] || { say "no prebuilt binary for $(uname -m)"; return 1; }
+  [[ $arch == x86_64 || $arch == aarch64 ]] || { say "no prebuilt binary for $arch"; return 1; }
   command -v curl >/dev/null || { say "curl is not installed"; return 1; }
-  local pinned_version="" pinned_sha=""
-  [[ -r $pin ]] && read -r pinned_version pinned_sha <"$pin" || true
+  local pinned_version="" pinned_arch="" pinned_sha="" line
+  if [[ -r $pin ]]; then
+    while read -r line || [[ -n $line ]]; do
+      read -r pinned_version pinned_arch pinned_sha <<<"$line"
+      [[ $pinned_arch == "$arch" ]] && break
+      pinned_version="" pinned_sha=""
+    done <"$pin"
+  fi
   if [[ $pinned_version != "$version" || ! $pinned_sha =~ ^[0-9a-f]{64}$ ]]; then
-    say "no binary pinned for $version in bin/omakeepickd.sha256"
+    say "no $arch binary pinned for $version in bin/omakeepickd.sha256"
     return 1
   fi
   local base="https://github.com/$repo/releases/download/v$version"

@@ -26,7 +26,7 @@ https://github.com/user-attachments/assets/ad275e2c-312c-4ed2-b3a7-d86c1eb85e74
 
 - Omarchy 4.
 - `wtype` for auto-type and `wl-clipboard` 2.3 or newer for copying. Both ship with Omarchy.
-- `curl`, to download the prebuilt helper (x86_64 only). Elsewhere, or with
+- `curl`, to download the prebuilt helper (x86_64 and aarch64). Elsewhere, or with
   `bin/install --source`, the helper is built from source, which needs Rust
   (`omarchy pkg add rust`).
 - A KeePass database in KDBX 3.1 or 4.x format. KeePassXC itself is not needed.
@@ -255,8 +255,8 @@ TOTP works with KeePassXC's `otp` field (`otpauth://` URIs, including Steam), Ke
     your home directory, and if that is a network mount that hangs, the daemon hangs with it,
     like the rest of your session.
 - **The prebuilt helper is pinned.** Each commit of the plugin names the SHA-256 of the one
-  release binary it installs (`bin/omakeepickd.sha256`), so a release file swapped later is
-  refused. From 0.1.1 on, release binaries also carry a GitHub build attestation, and
+  release binary per architecture it installs (`bin/omakeepickd.sha256`), so a release file
+  swapped later is refused. From 0.1.1 on, release binaries also carry a GitHub build attestation, and
   `gh attestation verify ~/.config/omarchy/plugins/mirecad.omakeepick/bin/omakeepickd -R mirecad/omakeepick`
   confirms that yours was built by this repository's release workflow. To skip the download
   entirely, build the helper yourself with `bin/install --source`.
@@ -316,19 +316,23 @@ unlock whose key file or database is stuck on it.
    `daemon/` so `Cargo.lock` follows. The workflows build with `--locked`.
 2. Run `cargo test --locked --release` in `daemon/`: the release workflow tests in release
    mode, where debug-only test hooks don't exist. Commit, and tag the commit `vX.Y.Z`.
-3. Push only the tag: `git push origin vX.Y.Z`. The release workflow attaches
-   `omakeepickd-x86_64-linux`, its `.sha256` and a build attestation.
-4. Verify the binary and pin it, then commit:
+3. Push only the tag: `git push origin vX.Y.Z`. The release workflow builds and tests the
+   daemon natively on an x86_64 and an aarch64 runner, and attaches `omakeepickd-x86_64-linux`
+   and `omakeepickd-aarch64-linux`, each with its `.sha256` and a build attestation.
+4. Verify the binaries and pin them, then commit:
 
    ```bash
-   gh release download vX.Y.Z -p omakeepickd-x86_64-linux -D /tmp/rel
-   gh attestation verify /tmp/rel/omakeepickd-x86_64-linux -R mirecad/omakeepick
-   printf '%s %s\n' X.Y.Z "$(sha256sum /tmp/rel/omakeepickd-x86_64-linux | cut -d' ' -f1)" \
-     > bin/omakeepickd.sha256
+   : > bin/omakeepickd.sha256
+   for arch in x86_64 aarch64; do
+     gh release download vX.Y.Z -p "omakeepickd-$arch-linux" -D /tmp/rel
+     gh attestation verify "/tmp/rel/omakeepickd-$arch-linux" -R mirecad/omakeepick
+     printf '%s %s %s\n' X.Y.Z "$arch" "$(sha256sum "/tmp/rel/omakeepickd-$arch-linux" | cut -d' ' -f1)" \
+       >> bin/omakeepickd.sha256
+   done
    ```
 
-   CI repeats both checks on `main`: the pinned hash must be that of the release binary, and
-   the binary's attestation must name this repository's release workflow.
+   CI repeats both checks on `main`: each pinned hash must be that of the release binary, and
+   each binary's attestation must name this repository's release workflow.
 
 5. Push `main`. `omarchy plugin update` follows `main`, and a plugin whose version has no pinned
    binary builds the daemon from source instead. CI checks the pin against the release.
