@@ -40,6 +40,10 @@ Panel {
     if (root.keepass) root.keepass.closeDatabase(null)
   }
 
+  function toggleIncludeExpired() {
+    if (root.keepass) root.keepass.setIncludeExpired(!root.keepass.includeExpired)
+  }
+
   // Pick a file first, then bring up the picker's unlock card on it.
   function openDatabase() {
     root.close()

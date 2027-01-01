@@ -29,7 +29,9 @@ Item {
   // refreshes that snapshot on every shell.json change, and it is there even
   // when no bar surface is hosting the widget.
   readonly property var settings: Model.entrySettings(shell ? shell.barConfig : null, pluginId)
-  readonly property var daemonSettings: Model.daemonSettings(settings)
+  readonly property bool configIncludeExpired: Model.boolSetting(settings, "includeExpired", false)
+  readonly property bool includeExpired: _includeExpiredOverride !== null ? _includeExpiredOverride : configIncludeExpired
+  readonly property var daemonSettings: Object.assign({}, Model.daemonSettings(settings), { includeExpired: includeExpired })
   readonly property bool notifyOnCopy: Model.boolSetting(settings, "notifyOnCopy", true)
 
   // ------------------------------------------------------------ published
@@ -63,6 +65,7 @@ Item {
 
   property bool _connected: false
   property bool _daemonMissing: false
+  property var _includeExpiredOverride: null
   property string _daemonPath: ""
   // bin/install runs at most once per reason per shell session, so a failing
   // download cannot loop.
@@ -225,6 +228,11 @@ Item {
     _resultsQuery = ""
   }
 
+  function setIncludeExpired(enabled) {
+    _includeExpiredOverride = Boolean(enabled)
+    pushSettings(true)
+  }
+
   function pushSettings(force) {
     if (!_connected) return
     var payload = JSON.stringify(daemonSettings)
@@ -234,10 +242,13 @@ Item {
       if (!reply.ok) {
         root._configured = ""
         console.warn("omakeepick: configure rejected: " + Model.errorText(reply))
+      } else if (root.phase === "unlocked" && (root._resultsQuery !== "" || root._results.length > 0)) {
+        root.sendSearch()
       }
     }, 15000)
   }
 
+  onConfigIncludeExpiredChanged: _includeExpiredOverride = null
   onDaemonSettingsChanged: Qt.callLater(root.pushSettings)
 
   // ------------------------------------------------------------- messages

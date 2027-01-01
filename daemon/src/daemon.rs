@@ -190,6 +190,7 @@ impl Core {
             "entryCount": self.open.as_ref().map_or(0, |o| o.index.len()),
             "lockAt": lock_at,
             "idleLockMinutes": self.settings.idle_lock_minutes,
+            "includeExpired": self.settings.include_expired,
             "lockReason": self.lock_reason.map(LockReason::as_str),
         })
     }
@@ -598,10 +599,11 @@ impl Daemon {
         // are waited for rather than raced against a lock, so that nothing decrypted is ever
         // left on a thread nobody waits for; the caller checks the epoch before it installs
         // the result.
+        let include_expired = self.core().settings.include_expired;
         let unsealing = tokio::task::spawn_blocking(move || {
             test_hold("OMAKEEPICK_TEST_HOLD_HANDOVER");
             handover.unseal().map(|(db, key)| {
-                let index = Index::build(&db);
+                let index = Index::build_with_expired(&db, include_expired);
                 (db, index, key)
             })
         });
@@ -684,7 +686,15 @@ impl Daemon {
             "configure" => {
                 let a: ConfigureArgs = args(line)?;
                 let mut core = self.core();
-                core.settings = core.settings.merged(&a.settings).map_err(ApiError::bad_request)?;
+                let next = core.settings.merged(&a.settings).map_err(ApiError::bad_request)?;
+                let expired_changed = next.include_expired != core.settings.include_expired;
+                core.settings = next;
+                if expired_changed {
+                    let include_expired = core.settings.include_expired;
+                    if let Some(open) = &mut core.open {
+                        open.index = Index::build_with_expired(&open.db, include_expired);
+                    }
+                }
                 drop(core);
                 self.emit_state();
                 ok()
@@ -855,11 +865,14 @@ impl Daemon {
 
     /// Installs a freshly opened database. If a lock arrived while it was being opened, the
     /// database is handed back (rejected) instead and the state stays as the lock left it.
-    fn install(self: &Arc<Self>, open: OpenDb, stamp: Stamp, epoch: u64) -> Option<OpenDb> {
+    fn install(self: &Arc<Self>, mut open: OpenDb, stamp: Stamp, epoch: u64) -> Option<OpenDb> {
         let mut core = self.core();
         if core.epoch != epoch {
             core.busy = false;
             return Some(open);
+        }
+        if open.index.includes_expired() != core.settings.include_expired {
+            open.index = Index::build_with_expired(&open.db, core.settings.include_expired);
         }
         let path = open.path.clone();
         core.store.remember(&path, open.keyfile.as_deref());
@@ -1272,8 +1285,14 @@ impl Daemon {
                     if core.epoch != epoch {
                         return;
                     }
+                    let include_expired = core.settings.include_expired;
+                    let index = if opened.index.includes_expired() == include_expired {
+                        opened.index
+                    } else {
+                        Index::build_with_expired(&opened.db, include_expired)
+                    };
                     let Some(open) = core.open.as_mut().filter(|o| o.path == path) else { return };
-                    open.replace_database(opened.db, opened.index);
+                    open.replace_database(opened.db, index);
                     let count = open.index.len();
                     core.open_stamp = Some(opened.stamp);
                     drop(core);

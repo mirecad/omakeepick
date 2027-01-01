@@ -826,10 +826,11 @@ fn strip_url(url: &str) -> String {
     rest.strip_prefix("www.").unwrap_or(rest).to_string()
 }
 
-/// Indexes every searchable entry: skips the Recycle Bin, expired entries and groups with
-/// searching disabled. The work is in proportion to the entries and groups there are, and the
-/// result to the text they hold; `opener` limits both before a database gets here.
-pub fn build_index(db: &Database) -> Vec<IndexedEntry> {
+/// Indexes every searchable entry: skips the Recycle Bin, groups with searching disabled and
+/// (unless `include_expired` is set) expired entries. The work is in proportion to the entries
+/// and groups there are, and the result to the text they hold; `opener` limits both before a
+/// database gets here.
+pub fn build_index_with_expired(db: &Database, include_expired: bool) -> Vec<IndexedEntry> {
     let mut groups = Groups::new(db);
     let now = Times::now();
     let mut out = Vec::new();
@@ -838,7 +839,7 @@ pub fn build_index(db: &Database) -> Vec<IndexedEntry> {
         if group.in_recycle_bin || !group.searching {
             continue;
         }
-        if entry.times.expires == Some(true) && entry.times.expiry < now {
+        if !include_expired && entry.times.expires == Some(true) && entry.times.expiry < now {
             continue;
         }
         let field = |name: &str| cut(entry.get(name).unwrap_or_default().trim(), MAX_INDEXED_TEXT_BYTES);
@@ -873,6 +874,11 @@ pub fn build_index(db: &Database) -> Vec<IndexedEntry> {
     out
 }
 
+/// Indexes every searchable, non-expired entry (see [`build_index_with_expired`]).
+pub fn build_index(db: &Database) -> Vec<IndexedEntry> {
+    build_index_with_expired(db, false)
+}
+
 /// The index of a database: its searchable entries by title, and each one by its UUID.
 ///
 /// The entries can be shared ([`Index::entries`]). A search that is under way keeps the ones
@@ -880,14 +886,25 @@ pub fn build_index(db: &Database) -> Vec<IndexedEntry> {
 pub struct Index {
     entries: Arc<[IndexedEntry]>,
     by_uuid: HashMap<String, usize>,
+    include_expired: bool,
 }
 
 impl Index {
+    /// See [`build_index_with_expired`] for what this costs: run it where the daemon is not kept
+    /// waiting.
+    pub fn build_with_expired(db: &Database, include_expired: bool) -> Index {
+        let entries: Arc<[IndexedEntry]> = build_index_with_expired(db, include_expired).into();
+        let by_uuid = entries.iter().enumerate().map(|(i, e)| (e.uuid.clone(), i)).collect();
+        Index { entries, by_uuid, include_expired }
+    }
+
     /// See [`build_index`] for what this costs: run it where the daemon is not kept waiting.
     pub fn build(db: &Database) -> Index {
-        let entries: Arc<[IndexedEntry]> = build_index(db).into();
-        let by_uuid = entries.iter().enumerate().map(|(i, e)| (e.uuid.clone(), i)).collect();
-        Index { entries, by_uuid }
+        Self::build_with_expired(db, false)
+    }
+
+    pub fn includes_expired(&self) -> bool {
+        self.include_expired
     }
 
     pub fn entries(&self) -> Arc<[IndexedEntry]> {

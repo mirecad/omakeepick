@@ -142,6 +142,7 @@ The settings live on the plugin's entry in `~/.config/omarchy/shell.json`:
 | `typeDelayMs` | 8 | delay between typed characters; raise it if apps drop keys |
 | `autotypeStartDelayMs` | 250 | wait before typing, so focus can return to the target window |
 | `recentCount` | 8 | recent entries shown before you type (the ones used since the unlock first) |
+| `includeExpired` | false | include expired entries in search results |
 | `notifyOnCopy` | true | show a notification with the countdown when something is copied |
 
 ### Auto-type syntax

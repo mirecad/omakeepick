@@ -14,6 +14,7 @@ pub struct Settings {
     pub type_delay_ms: u32,
     pub autotype_start_delay_ms: u32,
     pub recent_count: usize,
+    pub include_expired: bool,
 }
 
 impl Default for Settings {
@@ -25,6 +26,7 @@ impl Default for Settings {
             type_delay_ms: 8,
             autotype_start_delay_ms: 250,
             recent_count: 8,
+            include_expired: false,
         }
     }
 }
@@ -70,15 +72,17 @@ mod tests {
     #[test]
     fn merge_applies_known_keys_only() {
         let s = Settings::default()
-            .merged(&json!({"idleLockMinutes": 5, "notifyOnCopy": false, "typeDelayMs": null}))
+            .merged(&json!({"idleLockMinutes": 5, "includeExpired": true, "notifyOnCopy": false, "typeDelayMs": null}))
             .unwrap();
         assert_eq!(s.idle_lock_minutes, 5);
+        assert!(s.include_expired);
         assert_eq!(s.type_delay_ms, Settings::default().type_delay_ms);
     }
 
     #[test]
     fn merge_rejects_wrong_types_and_clamps() {
         assert!(Settings::default().merged(&json!({"idleLockMinutes": "x"})).is_err());
+        assert!(Settings::default().merged(&json!({"includeExpired": "yes"})).is_err());
         let s = Settings::default()
             .merged(&json!({"autotypeStartDelayMs": 0, "autotypeSequence": "  "}))
             .unwrap();

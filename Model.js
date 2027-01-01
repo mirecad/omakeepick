@@ -52,7 +52,8 @@ var SETTINGS = [
   { key: "autotypeSequence", type: "string", fallback: "{USERNAME}{TAB}{PASSWORD}{ENTER}" },
   { key: "typeDelayMs", type: "integer", fallback: 8, min: 0, max: 200 },
   { key: "autotypeStartDelayMs", type: "integer", fallback: 250, min: 50, max: 5000 },
-  { key: "recentCount", type: "integer", fallback: 8, min: 0, max: 50 }
+  { key: "recentCount", type: "integer", fallback: 8, min: 0, max: 50 },
+  { key: "includeExpired", type: "boolean", fallback: false }
 ]
 
 var ACTIONS = {
@@ -189,6 +190,7 @@ function daemonSettings(settings) {
   for (var i = 0; i < SETTINGS.length; i++) {
     var spec = SETTINGS[i]
     if (spec.type === "integer") out[spec.key] = intSetting(settings, spec.key, spec.fallback, spec.min, spec.max)
+    else if (spec.type === "boolean") out[spec.key] = boolSetting(settings, spec.key, spec.fallback)
     else out[spec.key] = stringSetting(settings, spec.key, spec.fallback)
   }
   return out
@@ -230,6 +232,7 @@ function emptyState() {
     entryCount: 0,
     lockAt: 0,
     idleLockMinutes: 0,
+    includeExpired: false,
     lockReason: ""
   }
 }
@@ -250,6 +253,7 @@ function normalizeState(message) {
     entryCount: Math.max(0, Math.floor(Number(m.entryCount) || 0)),
     lockAt: isFinite(lockAt) && lockAt > 0 ? lockAt : 0,
     idleLockMinutes: Math.max(0, Math.floor(Number(m.idleLockMinutes) || 0)),
+    includeExpired: m.includeExpired === true,
     lockReason: m.lockReason ? String(m.lockReason) : ""
   }
 }

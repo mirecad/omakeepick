@@ -28,6 +28,8 @@ KeyboardPanel {
   readonly property int remaining: phaseKey === "unlocked" ? Model.secondsUntil(daemonState.lockAt, host.now) : -1
   // What the plugin last configured, which the daemon's state echoes.
   readonly property int idleLockMinutes: keepass ? keepass.daemonSettings.idleLockMinutes : daemonState.idleLockMinutes
+  readonly property bool includeExpired: keepass ? keepass.includeExpired : daemonState.includeExpired
+  readonly property int toggleIndex: actions.length
 
   property int cursor: 0
   property bool cursorActive: false
@@ -56,14 +58,40 @@ KeyboardPanel {
     else if (action.key === "open") panel.host.openDatabase()
   }
 
-  // Moves through the two-column grid (a row is two steps), passing over
-  // buttons that do nothing in the current state.
-  function moveCursor(delta) {
-    var count = panel.actions.length
-    var step = delta > 0 ? 1 : -1
-    var next = ((panel.cursor + delta) % count + count) % count
-    for (var i = 0; i < count && !panel.actions[next].enabled; i++) next = (next + step + count) % count
-    if (panel.actions[next].enabled) panel.cursor = next
+  function itemEnabled(idx) {
+    if (idx === panel.toggleIndex) return panel.phaseKey !== "offline"
+    return idx >= 0 && idx < panel.actions.length && panel.actions[idx].enabled
+  }
+
+  function activateCurrent() {
+    if (!panel.cursorActive) {
+      panel.run(panel.actions[0])
+      return
+    }
+    if (panel.cursor === panel.toggleIndex) {
+      if (panel.itemEnabled(panel.toggleIndex)) panel.host.toggleIncludeExpired()
+      return
+    }
+    panel.run(panel.actions[panel.cursor])
+  }
+
+  // Moves through the two-column action grid and the toggle row below it,
+  // passing over items that do nothing in the current state.
+  function moveCursor(dx, dy) {
+    var count = panel.actions.length + 1
+    var next
+    var step
+    if (dx !== 0) {
+      step = dx > 0 ? 1 : -1
+      next = ((panel.cursor + step) % count + count) % count
+    } else {
+      step = dy > 0 ? 1 : -1
+      if (panel.cursor === panel.toggleIndex) next = dy > 0 ? 0 : 2
+      else if (panel.cursor < 2) next = dy > 0 ? panel.cursor + 2 : panel.toggleIndex
+      else next = dy > 0 ? panel.toggleIndex : panel.cursor - 2
+    }
+    for (var i = 0; i < count && !panel.itemEnabled(next); i++) next = (next + step + count) % count
+    if (panel.itemEnabled(next)) panel.cursor = next
   }
 
   PanelKeyCatcher {
@@ -72,12 +100,12 @@ KeyboardPanel {
     onMoveRequested: function(dx, dy) {
       if (!panel.cursorActive) {
         panel.cursorActive = true
-        if (!panel.actions[panel.cursor].enabled) panel.moveCursor(1)
+        if (!panel.itemEnabled(panel.cursor)) panel.moveCursor(1, 0)
         return
       }
-      panel.moveCursor(dx !== 0 ? dx : dy * 2)
+      panel.moveCursor(dx, dy)
     }
-    onActivateRequested: panel.run(panel.cursorActive ? panel.actions[panel.cursor] : panel.actions[0])
+    onActivateRequested: panel.activateCurrent()
     onCloseRequested: panel.host.close()
     onTabRequested: function(direction) { panel.host.switchPanel(direction) }
 
@@ -223,6 +251,27 @@ KeyboardPanel {
                 panel.cursor = index
               }
             }
+          }
+        }
+      }
+
+      Toggle {
+        width: parent.width
+        implicitHeight: Style.spacing.controlHeight
+        label: "Include expired entries"
+        titleSize: Style.font.bodySmall
+        checked: panel.includeExpired
+        foreground: panel.foreground
+        accent: panel.accent
+        fontFamily: panel.fontFamily
+        enabled: panel.phaseKey !== "offline"
+        opacity: enabled ? 1 : 0.45
+        hasCursor: panel.cursorActive && panel.cursor === panel.toggleIndex && enabled
+        onClicked: panel.host.toggleIncludeExpired()
+        onHovered: function(hovered) {
+          if (hovered && enabled) {
+            panel.cursorActive = true
+            panel.cursor = panel.toggleIndex
           }
         }
       }

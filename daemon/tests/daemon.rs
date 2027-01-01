@@ -1697,3 +1697,38 @@ fn entries_used_since_the_unlock_come_first() {
     act(&mut conn, "gitea", "copyPassword");
     assert_eq!(titles(&mut conn)[0], "Gitea home server");
 }
+
+#[test]
+fn include_expired_setting_reindexes_live_and_on_unlock() {
+    let env = Env::new();
+    let _daemon = env.serve();
+    let mut conn = env.connect();
+    let db = env.db_copy();
+
+    // Default: expired entries are excluded.
+    assert_eq!(unlock(&mut conn, &db, None)["ok"], true);
+    assert_eq!(conn.state()["includeExpired"], false);
+    assert_eq!(conn.state()["entryCount"], 7);
+    assert_eq!(conn.request("search", json!({"query": "Expired VPN"}))["total"], 0);
+
+    // Turning includeExpired on reindexes the open database immediately.
+    assert_eq!(conn.request("configure", json!({"settings": {"includeExpired": true}}))["ok"], true);
+    assert_eq!(conn.state()["includeExpired"], true);
+    assert_eq!(conn.state()["entryCount"], 8);
+    let found = conn.request("search", json!({"query": "Expired VPN"}));
+    assert_eq!(found["total"], 1);
+    assert_eq!(found["entries"][0]["title"], "Expired VPN");
+
+    // Unlocking while includeExpired is already on starts with expired entries included.
+    assert_eq!(conn.request("lock", json!({}))["ok"], true);
+    assert_eq!(unlock(&mut conn, &db, None)["ok"], true);
+    assert_eq!(conn.state()["includeExpired"], true);
+    assert_eq!(conn.state()["entryCount"], 8);
+    assert_eq!(conn.request("search", json!({"query": "Expired VPN"}))["total"], 1);
+
+    // Turning includeExpired back off drops expired entries immediately.
+    assert_eq!(conn.request("configure", json!({"settings": {"includeExpired": false}}))["ok"], true);
+    assert_eq!(conn.state()["includeExpired"], false);
+    assert_eq!(conn.state()["entryCount"], 7);
+    assert_eq!(conn.request("search", json!({"query": "Expired VPN"}))["total"], 0);
+}

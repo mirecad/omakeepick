@@ -140,7 +140,8 @@ test("configure always sends every daemon setting, clamped", () => {
     autotypeSequence: "{USERNAME}{TAB}{PASSWORD}{ENTER}",
     typeDelayMs: 8,
     autotypeStartDelayMs: 250,
-    recentCount: 8
+    recentCount: 8,
+    includeExpired: false
   })
   const custom = Model.daemonSettings({
     idleLockMinutes: "0",
@@ -148,6 +149,7 @@ test("configure always sends every daemon setting, clamped", () => {
     autotypeSequence: "  ",
     typeDelayMs: 99999,
     recentCount: "abc",
+    includeExpired: "yes",
     notifyOnCopy: false
   })
   assert.equal(custom.idleLockMinutes, 0)
@@ -155,6 +157,7 @@ test("configure always sends every daemon setting, clamped", () => {
   assert.equal(custom.autotypeSequence, "{USERNAME}{TAB}{PASSWORD}{ENTER}")
   assert.equal(custom.typeDelayMs, 200, "clamped to the daemon's limit")
   assert.equal(custom.recentCount, 8)
+  assert.equal(custom.includeExpired, true)
   assert.equal("notifyOnCopy" in custom, false, "notifyOnCopy stays in the plugin")
 })
 
@@ -200,6 +203,8 @@ test("state events normalise to safe defaults", () => {
   assert.equal(s.keyfile, "")
   assert.equal(s.lockReason, "")
   assert.equal(s.lockAt, 0)
+  assert.equal(s.includeExpired, false)
+  assert.equal(Model.normalizeState({ phase: "unlocked", includeExpired: true }).includeExpired, true)
   assert.equal(Model.normalizeState({ phase: "bogus" }).phase, "closed")
   assert.equal(Model.normalizeState({ phase: "locked", db: "/a/My Vault.kdbx" }).dbName, "My Vault")
   assert.equal(Model.normalizeState(null).phase, "closed")

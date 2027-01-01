@@ -58,6 +58,24 @@ fn indexes_searchable_entries_only() {
     assert!(entries["Jira"].has_totp && entries["Bank"].has_totp);
     assert!(!entries["Gitea home server"].has_totp);
     assert_eq!(*entries["Jira"].notes, "Ask IT for the recovery codes.");
+
+    // With `include_expired`, expired entries are indexed too (Recycle Bin and searching-off still skipped).
+    let with_expired = vault::build_index_with_expired(&open.db, true);
+    let mut expired_titles: Vec<&str> = with_expired.iter().map(|e| e.title.as_str()).collect();
+    expired_titles.sort();
+    assert_eq!(
+        expired_titles,
+        [
+            "Bank",
+            "Expired VPN",
+            "GitHub",
+            "GitLab work",
+            "Gitea home server",
+            "Jira",
+            "Kancelária Žilina",
+            "Router",
+        ]
+    );
 }
 
 #[test]

@@ -63,6 +63,7 @@ A `state` event is sent right after a client connects and after every state chan
   "entryCount": 0,
   "lockAt": 1761400000000,
   "idleLockMinutes": 30,
+  "includeExpired": false,
   "lockReason": "manual" | "idle" | "screen" | "sleep" | "pin" | "closed" | null
 }
 ```
@@ -180,3 +181,4 @@ The client must hide the overlay **before** sending `autotype` / `typePassword`.
 | `typeDelayMs` | 8 | delay between typed characters |
 | `autotypeStartDelayMs` | 250 | delay before typing starts |
 | `recentCount` | 8 | number of entries returned for an empty query |
+| `includeExpired` | false | include expired entries in search results |
