@@ -177,10 +177,17 @@ Item {
     Qt.callLater(root.focusView)
   }
 
+  function hideSecrets() {
+    passwordField.revealed = false
+    pinField.revealed = false
+    quickPinField.revealed = false
+  }
+
   function clearSecrets() {
     passwordField.text = ""
     pinField.text = ""
     quickPinField.text = ""
+    root.hideSecrets()
   }
 
   function prefillDrafts() {
@@ -202,6 +209,7 @@ Item {
   onViewChanged: {
     if (!root.opened) return
     root.unlockError = ""
+    root.hideSecrets()
     if (root.view === "search" && root.keepass) root.keepass.searchNow(root.filterText)
     else root.rebuildDisplay()
     Qt.callLater(root.focusView)
@@ -334,6 +342,8 @@ Item {
       root.pickFile("db")
     } else if (command === "pickKeyfile") {
       root.pickFile("keyfile")
+    } else if (command === "toggleReveal") {
+      if (!root.unlocking) field.revealed = !field.revealed
     } else if (command === "clearField") {
       field.text = ""
     }
@@ -343,6 +353,7 @@ Item {
     root.useMasterPassword = true
     root.unlockError = ""
     quickPinField.text = ""
+    root.hideSecrets()
   }
 
   function submitUnlock() {
@@ -369,6 +380,7 @@ Item {
     })
     passwordField.text = ""
     pinField.text = ""
+    root.hideSecrets()
   }
 
   function submitPin() {
@@ -382,6 +394,7 @@ Item {
       root.failUnlock(Model.errorText(reply))
     })
     quickPinField.text = ""
+    root.hideSecrets()
   }
 
   function failUnlock(message) {
@@ -403,6 +416,7 @@ Item {
     var serial = ++root.pickSerial
     root.pickingFile = true
     root.opened = false
+    root.hideSecrets()
     root.keepass.pickFile(kind, function(reply) {
       if (serial !== root.pickSerial) return
       root.pickingFile = false
@@ -768,24 +782,20 @@ Item {
           onCleared: root.clearKeyfile()
         }
 
-        TextField {
+        SecretField {
           id: passwordField
           width: parent.width
-          password: true
-          foreground: root.foreground
-          font.family: root.fontFamily
+          revealLabel: "password"
           placeholderText: root.unlocking ? "Unlocking…" : "Master password"
           readOnly: root.unlocking
           Keys.onPressed: function(event) { root.handleFormKey(event, passwordField) }
           onTextChanged: if (text.length > 0) root.unlockError = ""
         }
 
-        TextField {
+        SecretField {
           id: pinField
           width: parent.width
-          password: true
-          foreground: root.foreground
-          font.family: root.fontFamily
+          revealLabel: "PIN"
           placeholderText: "Quick-unlock PIN (optional)"
           readOnly: root.unlocking
           Keys.onPressed: function(event) { root.handleFormKey(event, pinField) }
@@ -795,7 +805,7 @@ Item {
           width: parent.width
           error: root.unlockError
           busy: root.unlocking
-          hint: "Enter unlocks · Tab switches fields"
+          hint: "Enter unlocks · Tab switches fields · Ctrl+H shows"
         }
       }
 
@@ -818,12 +828,10 @@ Item {
           subtitle: Model.lockReasonText(root.keepass ? root.keepass.lockReason : "")
         }
 
-        TextField {
+        SecretField {
           id: quickPinField
           width: parent.width
-          password: true
-          foreground: root.foreground
-          font.family: root.fontFamily
+          revealLabel: "PIN"
           placeholderText: root.unlocking ? "Unlocking…" : Model.pinPlaceholder(root.keepass ? root.keepass.pinAttemptsLeft : 0)
           readOnly: root.unlocking
           Keys.onPressed: function(event) { root.handleFormKey(event, quickPinField) }
@@ -1057,6 +1065,37 @@ Item {
         fontFamily: root.fontFamily
         fontSize: Style.font.iconSmall
         onClicked: picker.cleared()
+      }
+    }
+  }
+
+  // Masked input with an inline eye button to peek at the value. Keeps
+  // focus on the input when clicked so typing continues uninterrupted.
+  component SecretField: TextField {
+    id: field
+    property string revealLabel: "password"
+
+    password: true
+    revealed: false
+    foreground: root.foreground
+    font.family: root.fontFamily
+    trailingPadding: revealButton.width + Style.space(8)
+
+    PanelActionButton {
+      id: revealButton
+      anchors.right: parent.right
+      anchors.rightMargin: Style.space(4)
+      anchors.verticalCenter: parent.verticalCenter
+      size: Math.max(Style.space(20), field.implicitHeight - Style.space(8))
+      iconText: field.revealed ? "󰈉" : "󰈈"
+      tooltipText: (field.revealed ? "Hide " : "Show ") + field.revealLabel + " · Ctrl+H"
+      foreground: root.foreground
+      fontFamily: root.fontFamily
+      fontSize: Style.font.iconSmall
+      enabled: !field.readOnly
+      onClicked: {
+        field.revealed = !field.revealed
+        field.forceActiveFocus()
       }
     }
   }

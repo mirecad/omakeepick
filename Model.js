@@ -28,6 +28,7 @@ var KEYS = {
   PageDown: 0x01000017,
   B: 0x42,
   C: 0x43,
+  H: 0x48,
   K: 0x4b,
   L: 0x4c,
   O: 0x4f,
@@ -555,8 +556,10 @@ function formCommand(key, modifiers) {
   if (mods === MODS.Control) {
     if (key === KEYS.O) return "pickDatabase"
     if (key === KEYS.K) return "pickKeyfile"
+    if (key === KEYS.H) return "toggleReveal"
     if (key === KEYS.U) return "clearField"
   }
+  if (mods === (MODS.Control | MODS.Shift) && key === KEYS.H) return "toggleReveal"
   return ""
 }
 

@@ -82,7 +82,7 @@ The first time, the picker shows an unlock card:
 - **Master password.**
 - **PIN:** optional, at least 4 characters. It enables quick unlock for this session.
 
-Enter unlocks, and Tab moves between the fields. Both paths are remembered for next time.
+Enter unlocks, and Tab moves between the fields. Click the eye button or press **Ctrl+H** (**Ctrl+Shift+H**) to show or hide the master password or PIN while typing. Both paths are remembered for next time.
 
 Once the database is open, the picker searches it. The main keys are listed at the bottom of
 the picker:
