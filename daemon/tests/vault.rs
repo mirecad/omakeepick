@@ -182,7 +182,7 @@ async fn open_in_helper(
     keyfile: Option<&Path>,
     key: KeyMaterial,
 ) -> Result<(Database, KeyMaterial), VaultError> {
-    let mut opener = Opener::spawn(Path::new(BIN), path, keyfile).await?;
+    let mut opener = Opener::spawn(Path::new(BIN), path, keyfile, None, false).await?;
     opener.decrypt(key).await?.unseal()
 }
 
@@ -392,7 +392,9 @@ async fn the_helper_reports_errors_like_the_in_process_open() {
     let nothing = open("password.kdbx", None, "").await;
     assert!(matches!(nothing, Some(VaultError::BadRequest(_))), "{nothing:?}");
     // A helper that is not the daemon's binary cannot be started.
-    let spawn = Opener::spawn(Path::new("/nonexistent/omakeepickd"), &fixture("password.kdbx"), None).await;
+    let spawn =
+        Opener::spawn(Path::new("/nonexistent/omakeepickd"), &fixture("password.kdbx"), None, None, false)
+            .await;
     assert!(matches!(spawn.err(), Some(VaultError::Io(_))));
 }
 
@@ -404,7 +406,7 @@ async fn the_helper_reads_the_files_before_it_is_given_credentials() {
     let db = fixture("password-keyfile.kdbx");
     let keyfile = fixture("password-keyfile.keyx");
     // `spawn` takes no credentials, so none have been sent when `read` returns.
-    let mut opener = Opener::spawn(exe, &db, Some(&keyfile)).await.unwrap();
+    let mut opener = Opener::spawn(exe, &db, Some(&keyfile), None, false).await.unwrap();
     assert_eq!(opener.read().await.unwrap(), vault::read_database(&db).unwrap().1);
     // Sent now, they open the database, and the key file's contents come back with it.
     let (opened, used) = opener.decrypt(password(PASSWORD)).await.unwrap().unseal().unwrap();
@@ -414,7 +416,7 @@ async fn the_helper_reads_the_files_before_it_is_given_credentials() {
     // A key file or a database that cannot be read ends it there, credentials unsent.
     let dir = tempfile::tempdir().unwrap();
     let read = async |db: &Path, keyfile: Option<&Path>| {
-        Opener::spawn(exe, db, keyfile).await.unwrap().read().await.err()
+        Opener::spawn(exe, db, keyfile, None, false).await.unwrap().read().await.err()
     };
     let gone = fixture("missing.keyx");
     assert_eq!(read(&db, Some(&gone)).await, Some(VaultError::NotFound(gone)));
@@ -505,7 +507,7 @@ async fn the_helper_limits_its_memory_before_it_is_given_credentials() {
     );
     let limit = opener::HELPER_MEMORY_BYTES;
     for path in [fixture("password.kdbx"), argon.clone()] {
-        let mut opener = Opener::spawn(Path::new(BIN), &path, None).await.unwrap();
+        let mut opener = Opener::spawn(Path::new(BIN), &path, None, None, false).await.unwrap();
         opener.read().await.unwrap();
         let pid = opener.id().unwrap();
         assert_eq!(memory_limit(pid), (limit, limit), "{}", path.display());
@@ -522,7 +524,7 @@ async fn the_helper_limits_its_memory_before_it_is_given_credentials() {
     let lower = 512 << 20;
     for first in ["ulimit -d 524288", "ulimit -S -d 524288"] {
         let limited = helper_after(dir.path(), "limited-helper", first);
-        let mut opener = Opener::spawn(&limited, &fixture("password.kdbx"), None).await.unwrap();
+        let mut opener = Opener::spawn(&limited, &fixture("password.kdbx"), None, None, false).await.unwrap();
         opener.read().await.unwrap();
         assert_eq!(memory_limit(opener.id().unwrap()), (lower, lower), "{first}");
         let (db, _) = opener.decrypt(password(PASSWORD)).await.unwrap().unseal().unwrap();
@@ -533,7 +535,7 @@ async fn the_helper_limits_its_memory_before_it_is_given_credentials() {
     // in a limit that the 2 MiB each they would get otherwise are five times too much for,
     // whatever the session says about the stacks of threads.
     let small = helper_after(dir.path(), "small-helper", "ulimit -d 131072\nexport RUST_MIN_STACK=67108864");
-    let (db, _) = Opener::spawn(&small, &argon, None)
+    let (db, _) = Opener::spawn(&small, &argon, None, None, false)
         .await
         .unwrap()
         .decrypt(password(PASSWORD))
@@ -548,7 +550,7 @@ async fn the_helper_limits_its_memory_before_it_is_given_credentials() {
     let big = dir.path().join("big.kdbx");
     std::fs::write(&big, vec![0u8; 64 << 20]).unwrap();
     let tiny = helper_after(dir.path(), "tiny-helper", "ulimit -d 32768");
-    let refused = Opener::spawn(&tiny, &big, None).await.unwrap().read().await.err();
+    let refused = Opener::spawn(&tiny, &big, None, None, false).await.unwrap().read().await.err();
     assert!(matches!(&refused, Some(VaultError::Format(m)) if m.contains("more memory")), "{refused:?}");
 }
 
@@ -575,7 +577,7 @@ async fn a_database_that_unpacks_to_gigabytes_is_refused() {
     let file = kdbx4::with_attachment(PASSWORD, 2 << 30, kdf_memory);
     assert!(file.len() < 4 << 20, "{} bytes", file.len());
     std::fs::write(&large, file).unwrap();
-    let mut opener = Opener::spawn(Path::new(BIN), &large, None).await.unwrap();
+    let mut opener = Opener::spawn(Path::new(BIN), &large, None, None, false).await.unwrap();
     opener.read().await.unwrap();
     // Looked at before the helper is given the key to this file. A helper without the limit
     // would go on to fill the memory of the machine the test runs on.
@@ -666,8 +668,121 @@ async fn the_largest_database_that_is_accepted_opens() {
 async fn credentials_are_not_sent_before_the_files_are_read() {
     let db = fixture("password-keyfile.kdbx");
     let keyfile = fixture("password-keyfile.keyx");
-    let mut opener = Opener::spawn(&fixture("never-ready.sh"), &db, Some(&keyfile)).await.unwrap();
+    let mut opener =
+        Opener::spawn(&fixture("never-ready.sh"), &db, Some(&keyfile), None, false).await.unwrap();
     let outcome = opener.decrypt(password(PASSWORD)).await.err();
-    let request = 4 + db.as_os_str().len() + 4 + keyfile.as_os_str().len();
+    let request = 4 + db.as_os_str().len() + 4 + keyfile.as_os_str().len() + 1;
     assert_eq!(outcome, Some(VaultError::Io(request.to_string())));
+}
+
+#[test]
+fn kdbx4_opens_with_hardware_key_combinations() {
+    let cr_resp = Zeroizing::new([0xab; 20]);
+    let wrong_cr = Zeroizing::new([0xcd; 20]);
+    let kf_xml = vault::read_keyfile(&fixture("password-keyfile.keyx")).unwrap();
+    let kf_raw = vault::read_keyfile(&fixture("raw.key")).unwrap();
+    let kf_xml_elem = vault::parse_keyfile_element(&kf_xml);
+    let kf_raw_elem = vault::parse_keyfile_element(&kf_raw);
+
+    // Seed ending in 0x20 exercises the KeePassXC PKCS#7 padding edge case.
+    let mut salt_20 = [0x44u8; 32];
+    salt_20[31] = 0x20;
+
+    type Case<'a> = (&'a str, Option<&'a str>, Option<(&'a [u8], &'a [u8])>, [u8; 32], bool);
+    let cases: &[Case<'_>] = &[
+        ("pw+hw", Some(PASSWORD), None, [0x11; 32], true),
+        ("pw+xml+hw", Some(PASSWORD), Some((&kf_xml, &kf_xml_elem)), salt_20, true),
+        ("raw+hw", None, Some((&kf_raw, &kf_raw_elem)), [0x22; 32], false),
+        ("hw-only", None, None, salt_20, false),
+    ];
+
+    for (title, pw, kf, salt, argon2id) in cases {
+        let data = kdbx4::with_credentials(title, *pw, kf.map(|(_, e)| e), Some(&cr_resp), *salt, *argon2id);
+        let challenge = vault::check_and_extract_challenge(&data).unwrap();
+        assert_eq!(challenge, vault::ChallengeKind::Kdbx4(salt.to_vec()));
+
+        let mat = KeyMaterial::from_password(Zeroizing::new(pw.unwrap_or("").into()));
+        let mat = match kf {
+            Some((raw, _)) => mat.with_keyfile(Zeroizing::new(raw.to_vec())),
+            None => mat,
+        };
+        let db = vault::parse_database_with_response(&data, &mat, Some(&cr_resp))
+            .unwrap_or_else(|e| panic!("{title}: {e}"));
+        let titles: Vec<String> = vault::build_index(&db).into_iter().map(|e| e.title).collect();
+        assert_eq!(titles, [*title]);
+
+        assert_eq!(
+            vault::parse_database_with_response(&data, &mat, Some(&wrong_cr)).err(),
+            Some(VaultError::BadCredentials),
+            "{title} wrong hmac"
+        );
+    }
+}
+
+#[test]
+fn parse_keyfile_element_matches_expected_formats() {
+    use sha2::{Digest, Sha256};
+
+    // 32-byte raw
+    let raw32: Vec<u8> = (0..32).collect();
+    assert_eq!(&*vault::parse_keyfile_element(&raw32), &raw32);
+
+    // 64-byte hex
+    let hex64 = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+    assert_eq!(vault::parse_keyfile_element(hex64.as_bytes()).len(), 32);
+
+    // Bare arbitrary file -> SHA-256
+    let bare = b"arbitrary key file content";
+    assert_eq!(&*vault::parse_keyfile_element(bare), Sha256::digest(bare).as_slice());
+
+    // XML v2.0 with whitespace
+    let xml_v2 = b"<?xml version=\"1.0\" encoding=\"utf-8\"?>
+        <KeyFile><Meta><Version>2.0</Version></Meta>
+        <Key><Data Hash=\"ABCD\">36057B1C 35037FD9 62257893 C0A22403 EE3F8FBB 504D9981 08B821CB 00D28F89</Data></Key></KeyFile>";
+    assert_eq!(vault::parse_keyfile_element(xml_v2).len(), 32);
+
+    // XML v1.0 base64
+    let xml_v1 = b"<KeyFile><Key><Data>NXyYiJMHg3ls+eBmjbAjWec9lcOToJiofbhNiFMTJMw=</Data></Key></KeyFile>";
+    assert_eq!(vault::parse_keyfile_element(xml_v1).len(), 32);
+}
+
+#[test]
+fn kdbx3_header_extracts_master_seed_and_position() {
+    let data = std::fs::read(fixture("password.kdbx")).unwrap();
+    let challenge = vault::check_and_extract_challenge(&data).unwrap();
+    match challenge {
+        vault::ChallengeKind::Kdbx3 { master_seed, field_pos, field_len } => {
+            assert_eq!(data[field_pos], 4);
+            assert_eq!(field_len, master_seed.len());
+            assert_eq!(field_len, 32);
+            assert_eq!(&data[field_pos + 3..field_pos + 3 + field_len], master_seed.as_slice());
+        }
+        other => panic!("expected Kdbx3, got {other:?}"),
+    }
+}
+
+/// Generates `slot1.kdbx` (passive, `salt[31] == 0x20`, password + hwkey) and `slot2.kdbx`
+/// (touch-required, hwkey-only) for `daemon/tests/manual/hwkey-vm.py`.
+#[test]
+#[ignore]
+fn generate_vm_hwkey_fixtures() {
+    let dir = PathBuf::from(std::env::var_os("OMAKEEPICK_GEN_FIXTURES_DIR").expect("fixtures dir"));
+    let hmac_hex = std::env::var("OMAKEEPICK_GEN_HMAC_HEX").expect("hmac hex");
+    assert_eq!(hmac_hex.len(), 40);
+    let mut cr = [0u8; 20];
+    for (i, slot) in cr.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hmac_hex[i * 2..i * 2 + 2], 16).unwrap();
+    }
+    let mut salt = [0x33u8; 32];
+    salt[31] = 0x20;
+    std::fs::write(
+        dir.join("slot1.kdbx"),
+        kdbx4::with_credentials("SlotOne", Some(PASSWORD), None, Some(&cr), salt, true),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("slot2.kdbx"),
+        kdbx4::with_credentials("SlotTwo", None, None, Some(&cr), salt, true),
+    )
+    .unwrap();
 }

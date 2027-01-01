@@ -31,8 +31,10 @@ var KEYS = {
   K: 0x4b,
   L: 0x4c,
   O: 0x4f,
+  R: 0x52,
   T: 0x54,
-  U: 0x55
+  U: 0x55,
+  Y: 0x59
 }
 
 var MODS = {
@@ -70,8 +72,11 @@ var ERROR_TEXT = {
   busy: "Still busy, try again in a moment",
   locked: "The database is locked",
   not_found: "Not found",
-  bad_credentials: "Wrong password or key file",
+  bad_credentials: "Wrong password, key file or hardware key",
   keyfile_error: "The key file could not be read",
+  hwkey_not_found: "Hardware key is not connected",
+  hwkey_timeout: "Hardware key timed out waiting for touch",
+  hwkey_error: "Hardware key error",
   format_error: "Not a KeePass database",
   bad_request: "The request was rejected",
   no_quick_unlock: "Quick unlock is no longer available",
@@ -218,14 +223,150 @@ function parseLine(line) {
   return { kind: "invalid" }
 }
 
+// ------------------------------------------------------- hardware keys
+
+function normalizeHardwareKey(value) {
+  if (!isPlainObject(value)) return null
+  var slot = Math.floor(Number(value.slot))
+  if (slot !== 1 && slot !== 2) return null
+  var serial = null
+  if (value.serial !== undefined && value.serial !== null && value.serial !== "") {
+    var parsed = Math.floor(Number(value.serial))
+    if (isFinite(parsed) && parsed > 0 && parsed <= 0xffffffff) serial = parsed
+  }
+  return { serial: serial, slot: slot }
+}
+
+function normalizeDetectedKeys(list) {
+  var out = []
+  if (!Array.isArray(list)) return out
+  for (var i = 0; i < list.length; i++) {
+    var k = list[i]
+    if (!isPlainObject(k)) continue
+    var slot = Math.floor(Number(k.slot))
+    var serial = Math.floor(Number(k.serial))
+    if ((slot !== 1 && slot !== 2) || !isFinite(serial) || serial <= 0 || serial > 0xffffffff) continue
+    out.push({
+      serial: serial,
+      slot: slot,
+      name: k.name ? String(k.name) : "Hardware key",
+      transport: k.transport === "pcsc" ? "pcsc" : "usb",
+      touch: k.touch === true
+    })
+  }
+  return out
+}
+
+function sameHardwareKey(a, b) {
+  if (!a || !b) return false
+  return a.slot === b.slot && (a.serial || null) === (b.serial || null)
+}
+
+function findDetectedHardwareKey(selected, detected) {
+  if (!selected || !Array.isArray(detected)) return null
+  for (var i = 0; i < detected.length; i++) {
+    if (sameHardwareKey(selected, detected[i])) return detected[i]
+  }
+  return null
+}
+
+function detectedKeyText(key) {
+  if (!key) return ""
+  var label = (key.name || "Hardware key") + " [" + key.serial + "] · Slot " + key.slot
+  if (key.touch) label += " · Touch"
+  return label
+}
+
+function preferredDetectedHardwareKey(selected, detected) {
+  if (!Array.isArray(detected) || detected.length === 0) return null
+  if (selected && selected.slot) {
+    for (var i = 0; i < detected.length; i++) {
+      if (detected[i].slot === selected.slot) return detected[i]
+    }
+  }
+  return detected[0]
+}
+
+function detectedSerialsSummary(selected, detected) {
+  if (!Array.isArray(detected) || detected.length === 0) return ""
+  var alt = preferredDetectedHardwareKey(selected, detected)
+  var serials = []
+  for (var i = 0; i < detected.length; i++) {
+    var s = detected[i].serial
+    if (s && serials.indexOf(s) === -1) serials.push(s)
+  }
+  if (serials.length === 1 && alt) return "[" + alt.serial + "] · Slot " + alt.slot
+  var parts = []
+  for (var j = 0; j < serials.length; j++) parts.push("[" + serials[j] + "]")
+  return parts.join(", ")
+}
+
+function hardwareKeyLabel(selected, detected, permissionDenied, scanning) {
+  if (selected) {
+    var match = findDetectedHardwareKey(selected, detected)
+    if (match) return detectedKeyText(match)
+    var base = selected.serial
+      ? "Hardware key [" + selected.serial + "] · Slot " + selected.slot
+      : "Hardware key · Slot " + selected.slot
+    if (scanning) return base
+    if (Array.isArray(detected) && detected.length > 0) {
+      var found = detectedSerialsSummary(selected, detected)
+      if (selected.serial) {
+        return "Key [" + selected.serial + "] not connected — detected " + found + " (Ctrl+Y or click to switch)"
+      }
+      return "Slot " + selected.slot + " not found — detected " + found + " (Ctrl+Y or click to switch)"
+    }
+    return base + " (not connected)"
+  }
+  if (permissionDenied && (!Array.isArray(detected) || detected.length === 0)) {
+    return "Hardware key (permission denied)"
+  }
+  return "No hardware key"
+}
+
+function hardwareKeyMismatchHint(selected, detected, scanning) {
+  if (!selected || scanning) return ""
+  if (!Array.isArray(detected) || detected.length === 0) return ""
+  if (findDetectedHardwareKey(selected, detected)) return ""
+  var found = detectedSerialsSummary(selected, detected)
+  if (!found) return ""
+  return "Detected " + found + " — press Ctrl+Y or click to switch"
+}
+
+function hardwareKeySummary(selected) {
+  if (!selected) return "None"
+  return selected.serial
+    ? "[" + selected.serial + "] · Slot " + selected.slot
+    : "Slot " + selected.slot
+}
+
+function nextHardwareKey(current, detected) {
+  if (!Array.isArray(detected) || detected.length === 0) return null
+  if (!current) return { serial: detected[0].serial, slot: detected[0].slot }
+  for (var i = 0; i < detected.length; i++) {
+    if (sameHardwareKey(current, detected[i])) {
+      if (i + 1 < detected.length) {
+        return { serial: detected[i + 1].serial, slot: detected[i + 1].slot }
+      }
+      return null
+    }
+  }
+  var preferred = preferredDetectedHardwareKey(current, detected)
+  return preferred ? { serial: preferred.serial, slot: preferred.slot } : { serial: detected[0].serial, slot: detected[0].slot }
+}
+
+// --------------------------------------------------------------- state
+
 function emptyState() {
   return {
     phase: "closed",
     busy: false,
+    touchRequired: false,
     quickUnlock: false,
     pinAttemptsLeft: 0,
     db: "",
     keyfile: "",
+    hardwareKey: null,
     dbName: "",
     entryCount: 0,
     lockAt: 0,
@@ -242,10 +383,12 @@ function normalizeState(message) {
   return {
     phase: phase,
     busy: m.busy === true,
+    touchRequired: m.touchRequired === true,
     quickUnlock: m.quickUnlock === true,
     pinAttemptsLeft: Math.max(0, Math.floor(Number(m.pinAttemptsLeft) || 0)),
     db: m.db ? String(m.db) : "",
     keyfile: m.keyfile ? String(m.keyfile) : "",
+    hardwareKey: normalizeHardwareKey(m.hardwareKey),
     dbName: m.dbName ? String(m.dbName) : (m.db ? baseName(String(m.db)).replace(/\.kdbx$/i, "") : ""),
     entryCount: Math.max(0, Math.floor(Number(m.entryCount) || 0)),
     lockAt: isFinite(lockAt) && lockAt > 0 ? lockAt : 0,
@@ -467,9 +610,11 @@ function publicStatus(connected, state) {
     connected: connected === true,
     phase: phaseKey(connected, s),
     busy: s.busy === true,
+    touchRequired: s.touchRequired === true,
     quickUnlock: s.quickUnlock === true,
     db: s.db || "",
     keyfile: s.keyfile || "",
+    hardwareKey: normalizeHardwareKey(s.hardwareKey),
     dbName: s.dbName || "",
     entryCount: s.entryCount || 0,
     lockAt: s.lockAt || 0,
@@ -555,6 +700,8 @@ function formCommand(key, modifiers) {
   if (mods === MODS.Control) {
     if (key === KEYS.O) return "pickDatabase"
     if (key === KEYS.K) return "pickKeyfile"
+    if (key === KEYS.Y) return "cycleHardwareKey"
+    if (key === KEYS.R) return "refreshHardwareKeys"
     if (key === KEYS.U) return "clearField"
   }
   return ""
@@ -595,6 +742,15 @@ if (typeof module !== "undefined" && module.exports) {
     parseLine: parseLine,
     emptyState: emptyState,
     normalizeState: normalizeState,
+    normalizeHardwareKey: normalizeHardwareKey,
+    normalizeDetectedKeys: normalizeDetectedKeys,
+    sameHardwareKey: sameHardwareKey,
+    findDetectedHardwareKey: findDetectedHardwareKey,
+    detectedKeyText: detectedKeyText,
+    hardwareKeyLabel: hardwareKeyLabel,
+    hardwareKeyMismatchHint: hardwareKeyMismatchHint,
+    hardwareKeySummary: hardwareKeySummary,
+    nextHardwareKey: nextHardwareKey,
     normalizeEntry: normalizeEntry,
     normalizeEntries: normalizeEntries,
     backoffDelay: backoffDelay,

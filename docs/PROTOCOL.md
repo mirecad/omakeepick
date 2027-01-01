@@ -26,8 +26,8 @@ Request (client → daemon):
 ```
 
 `id` is any integer chosen by the client; it is echoed in the reply. Requests are answered
-in order per connection, except `unlock`, `quickUnlock`, `act` and `pickFile`, which can take a
-while and may be answered after later requests.
+in order per connection, except `unlock`, `quickUnlock`, `act`, `pickFile`, `search` and
+`listHardwareKeys`, which can take a while and may be answered after later requests.
 
 Reply (daemon → client):
 
@@ -55,10 +55,12 @@ A `state` event is sent right after a client connects and after every state chan
   "event": "state",
   "phase": "closed" | "locked" | "unlocked",
   "busy": false,
+  "touchRequired": false,
   "quickUnlock": false,
   "pinAttemptsLeft": 0,
   "db": "/home/me/Secrets.kdbx",
   "keyfile": "/home/me/Secrets.keyx",
+  "hardwareKey": {"serial": 12345678, "slot": 2},
   "dbName": "Secrets",
   "entryCount": 0,
   "lockAt": 1761400000000,
@@ -68,13 +70,15 @@ A `state` event is sent right after a client connects and after every state chan
 ```
 
 * `phase`
-  * `closed`: no database is open and no quick-unlock key exists. `db`/`keyfile` hold the
-    *last used* paths (for pre-filling the unlock card) or `null`.
-  * `locked`: a database was open and is now locked. `db`/`keyfile` are its paths. If
-    `quickUnlock` is true the PIN (`quickUnlock` command) re-opens it; otherwise a full
-    `unlock` is required.
+  * `closed`: no database is open and no quick-unlock key exists. `db`/`keyfile`/`hardwareKey` hold
+    the *last used* values (for pre-filling the unlock card) or `null`.
+  * `locked`: a database was open and is now locked. `db`/`keyfile`/`hardwareKey` are its
+    values. If `quickUnlock` is true the PIN (`quickUnlock` command) re-opens it; otherwise a
+    full `unlock` is required.
   * `unlocked`: entries can be searched and used.
-* `busy`: an unlock (key derivation) or reload is in progress. Show a spinner, ignore input.
+* `busy`: an unlock (key derivation or hardware key challenge) or reload is in progress. Show a
+  spinner, ignore input.
+* `touchRequired`: true while a connected hardware key is waiting for a physical touch.
 * `pinAttemptsLeft`: remaining PIN tries while `quickUnlock` is true (starts at 3).
 * `lockAt`: Unix epoch milliseconds when the idle timer will lock the database, or `null`.
   Every `search`, `act` and `touch` pushes it forward.
@@ -87,13 +91,14 @@ A `state` event is sent right after a client connects and after every state chan
 |---|---|---|---|
 | `status` | — | `{"state": {…}}` | — |
 | `configure` | `settings: {…}` (see below, all optional) | `{}` | `bad_request` |
-| `unlock` | `db` (path), `keyfile` (path or null), `password` (string, may be empty if a key file is given), `pin` (string or null) | `{}` | `busy`, `not_found`, `bad_credentials`, `keyfile_error`, `format_error`, `bad_request`, `cancelled` |
-| `quickUnlock` | `pin` | `{}` | `no_quick_unlock`, `bad_pin` (+ `attemptsLeft`), `busy`, `cancelled` |
+| `unlock` | `db` (path), `keyfile` (path or null), `hardwareKey` (`{"serial": u32 \| null, "slot": 1 \| 2}` or null), `password` (string, may be empty if a key file or hardware key is given), `pin` (string or null) | `{}` | `busy`, `not_found`, `bad_credentials`, `keyfile_error`, `hwkey_not_found`, `hwkey_timeout`, `hwkey_error`, `format_error`, `bad_request`, `cancelled` |
+| `quickUnlock` | `pin` | `{}` | `no_quick_unlock`, `bad_pin` (+ `attemptsLeft`), `hwkey_not_found`, `hwkey_timeout`, `hwkey_error`, `busy`, `cancelled` |
+| `listHardwareKeys` | — | `{"keys": [{"serial": u32, "slot": 1 \| 2, "name": "…", "transport": "usb" \| "pcsc", "touch": bool}], "connectedDevices": n, "permissionDenied": bool}` | `hwkey_timeout`, `hwkey_error` |
 | `lock` | `reason` (optional, `manual` default; `screen` from the lock-screen watcher) | `{}` | — |
 | `close` | — | `{}` | — |
 | `search` | `query` (string, at most 256 bytes; only the first 16 words count), `limit` (int, default 50, at most 500) | `{"entries": [Entry…], "total": n}` | `locked`, `bad_request`, `cancelled` |
 | `act` | `entry` (entry id), `action` (see below) | `{}`; copy actions: `{"clearsIn": seconds, "copied": "password"}` | `locked`, `not_found`, `no_field`, `autotype_disabled`, `tool_missing`, `failed`, `cancelled` |
-| `pickFile` | `kind`: `db` or `keyfile` | `{"path": "/abs/path", "keyfile": "/abs/path" \| null}` (for `db`: the key file last used with that database) | `cancelled`, `failed` |
+| `pickFile` | `kind`: `db` or `keyfile` | `{"path": "/abs/path", "keyfile": "/abs/path" \| null, "hardwareKey": {…} \| null}` (for `db`: the key file and hardware key last used with that database) | `cancelled`, `failed` |
 | `touch` | — | `{}` | — |
 | `quit` | — | `{}` (the daemon locks, wipes and exits) | — |
 
@@ -109,11 +114,17 @@ fails with `cancelled`.
 
 A lock always wins over an unlock that is still running. If `lock`, `close` or an automatic
 lock (idle, screen lock, suspend) arrives while an `unlock` or `quickUnlock` is in progress, the
-daemon drops the credentials, kills the helper process that reads the files and derives the
-key, and the request fails with `cancelled` at once, whether the helper was deriving or stuck
-reading a file; the state stays as the lock left it. A quick unlock cancelled by a lock that keeps the PIN (manual,
+daemon drops the credentials, stops the helper process (sending `SIGTERM` briefly first if it is
+waiting on a hardware key, so it aborts the key's touch prompt and reattaches the HID driver,
+then `SIGKILL`), and the request fails with `cancelled` at once; the state stays as the lock
+left it. A quick unlock always re-challenges the hardware key (HMAC responses are never cached
+in memory). A quick unlock cancelled by a lock that keeps the PIN (manual,
 idle, screen) keeps it; one cancelled by suspend or `close` loses it, whether the PIN was right
-(`cancelled`) or wrong (`no_quick_unlock`). A reload that was reading the file is killed too.
+(`cancelled`) or wrong (`no_quick_unlock`). If a hardware key is unplugged or times out during a
+quick unlock, the PIN key is kept. A reload that was reading the file is stopped too. On a
+database that uses a hardware key, background reload never waits for touch: passive slots reload
+automatically, while touch-required or unplugged keys keep the open database and emit a warning
+notice.
 
 The same holds for `act`, which fails with `cancelled` at once wherever a lock finds it: in
 the wait before typing, in a `{DELAY}`, while a value is typed or pasted, or while `wl-copy`

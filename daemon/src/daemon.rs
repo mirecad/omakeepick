@@ -14,6 +14,7 @@ use zeroize::Zeroizing;
 use crate::autotype::{self, Fields, PasteTypist, Wtype};
 use crate::clipboard::Clipboard;
 use crate::config::Settings;
+use crate::hwkey::HwKeySpec;
 use crate::inflight::Tracker;
 use crate::opener::Opener;
 use crate::protocol::{ApiError, Reply, args, ok, ok_with};
@@ -55,6 +56,7 @@ impl LockReason {
 struct LockedDb {
     path: PathBuf,
     keyfile: Option<PathBuf>,
+    hwkey: Option<HwKeySpec>,
     quick: Option<QuickBlob>,
 }
 
@@ -66,6 +68,8 @@ pub struct Core {
     open_stamp: Option<Stamp>,
     locked: Option<LockedDb>,
     busy: bool,
+    /// True while a connected hardware key is waiting for a physical touch.
+    touch_required: bool,
     /// Set from logind's announcement of a sleep until it reports the wake-up. Nothing is
     /// unlocked meanwhile: an unlock that starts after the sleep's lock is not cancelled by it
     /// and would leave an open database in RAM, and so in a hibernation image.
@@ -103,6 +107,13 @@ const TOOK_TOO_LONG: &str = "Opening the database took too long and was abandone
 /// they are on is not answering.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_TOO_LONG: &str = "Reading the database or the key file took too long and was abandoned";
+
+/// Backstop for a hardware key challenge (the driver itself times out waiting for touch at 30s).
+const HWKEY_TIMEOUT: Duration = Duration::from_secs(45);
+const HWKEY_TOO_LONG: &str = "Waiting for the hardware key took too long and was abandoned";
+
+/// Timeout for enumerating connected hardware keys.
+const LIST_HWKEYS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long a suspend is held back for a killed helper that was never given credentials. A
 /// helper that `SIGKILL` has not ended by then is stuck in a file read the kernel will not
@@ -164,13 +175,14 @@ impl Core {
     }
 
     fn state(&self) -> Value {
-        let (db, keyfile) = match (&self.open, &self.locked) {
-            (Some(open), _) => (Some(open.path.clone()), open.keyfile.clone()),
-            (None, Some(locked)) => (Some(locked.path.clone()), locked.keyfile.clone()),
+        let (db, keyfile, hwkey) = match (&self.open, &self.locked) {
+            (Some(open), _) => (Some(open.path.clone()), open.keyfile.clone(), open.hwkey),
+            (None, Some(locked)) => (Some(locked.path.clone()), locked.keyfile.clone(), locked.hwkey),
             (None, None) => {
                 let last = self.store.data.last_db.clone();
                 let keyfile = last.as_deref().and_then(|db| self.store.keyfile_for(db));
-                (last, keyfile)
+                let hwkey = last.as_deref().and_then(|db| self.store.hwkey_for(db));
+                (last, keyfile, hwkey)
             }
         };
         let quick = self.locked.as_ref().and_then(|l| l.quick.as_ref());
@@ -182,11 +194,13 @@ impl Core {
             "version": env!("CARGO_PKG_VERSION"),
             "phase": self.phase(),
             "busy": self.busy,
+            "touchRequired": self.touch_required,
             "quickUnlock": quick.is_some(),
             "pinAttemptsLeft": quick.map_or(0, QuickBlob::attempts_left),
             "dbName": db.as_deref().map(db_name),
             "db": db,
             "keyfile": keyfile,
+            "hardwareKey": hwkey,
             "entryCount": self.open.as_ref().map_or(0, |o| o.index.len()),
             "lockAt": lock_at,
             "idleLockMinutes": self.settings.idle_lock_minutes,
@@ -199,6 +213,7 @@ impl Core {
     fn lock(&mut self, reason: LockReason) -> bool {
         self.watcher = None;
         self.session.clear();
+        self.touch_required = false;
         self.epoch += 1;
         self.epoch_tx.send_replace(self.epoch);
         if reason.wipes_quick_unlock() {
@@ -206,9 +221,9 @@ impl Core {
         }
         let interrupted = self.busy;
         let changed = if let Some(open) = self.open.take() {
-            let OpenDb { path, keyfile, quick, .. } = open;
+            let OpenDb { path, keyfile, hwkey, quick, .. } = open;
             let quick = if reason.wipes_quick_unlock() { None } else { quick };
-            self.locked = Some(LockedDb { path, keyfile, quick });
+            self.locked = Some(LockedDb { path, keyfile, hwkey, quick });
             true
         } else if let Some(locked) = &mut self.locked {
             let wiped = reason.wipes_quick_unlock() && locked.quick.is_some();
@@ -247,9 +262,11 @@ impl Core {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct UnlockArgs {
     db: String,
     keyfile: Option<String>,
+    hardware_key: Option<HwKeySpec>,
     #[serde(default)]
     password: Zeroizing<String>,
     pin: Option<Zeroizing<String>>,
@@ -407,6 +424,7 @@ impl Daemon {
                 open_stamp: None,
                 locked: None,
                 busy: false,
+                touch_required: false,
                 sleeping: false,
                 epoch: 0,
                 epoch_tx: tokio::sync::watch::channel(0).0,
@@ -542,6 +560,8 @@ impl Daemon {
         self: &Arc<Self>,
         path: &Path,
         keyfile: Option<&Path>,
+        hwkey: Option<HwKeySpec>,
+        may_block: bool,
         epoch: u64,
     ) -> Result<(Opener, Stamp), OpenError> {
         if !self.still(epoch) {
@@ -552,7 +572,7 @@ impl Daemon {
         let mut opener = tokio::select! {
             biased;
             () = self.locked_since(epoch) => return Err(OpenError::Cancelled),
-            opener = Opener::spawn(Path::new("/proc/self/exe"), path, keyfile) => opener?,
+            opener = Opener::spawn(Path::new("/proc/self/exe"), path, keyfile, hwkey, may_block) => opener?,
         };
         let outcome = tokio::select! {
             biased;
@@ -562,6 +582,46 @@ impl Daemon {
         };
         match outcome {
             Ok(stamp) => Ok((opener, stamp)),
+            Err(e) => {
+                self.discard(opener);
+                Err(e)
+            }
+        }
+    }
+
+    /// Waits for any hardware key challenge to finish inside the helper, emitting
+    /// `touchRequired: true` while the key waits for physical touch. Still holds no password.
+    async fn wait_challenge(
+        self: &Arc<Self>,
+        mut opener: Opener,
+        epoch: u64,
+    ) -> Result<(Opener, Option<u32>), OpenError> {
+        let on_touch = || {
+            let mut core = self.core();
+            if core.epoch == epoch {
+                core.touch_required = true;
+                drop(core);
+                self.emit_state();
+            }
+        };
+        let outcome = tokio::select! {
+            biased;
+            () = self.locked_since(epoch) => Err(OpenError::Cancelled),
+            res = opener.wait_challenge(on_touch) => res.map_err(OpenError::Vault),
+            () = tokio::time::sleep(HWKEY_TIMEOUT) => {
+                Err(OpenError::Vault(VaultError::HwKeyTimeout(HWKEY_TOO_LONG.into())))
+            }
+        };
+        {
+            let mut core = self.core();
+            if core.touch_required {
+                core.touch_required = false;
+                drop(core);
+                self.emit_state();
+            }
+        }
+        match outcome {
+            Ok(serial) => Ok((opener, serial)),
             Err(e) => {
                 self.discard(opener);
                 Err(e)
@@ -610,15 +670,18 @@ impl Daemon {
         Ok(Opened { db, index, key, stamp })
     }
 
-    /// Both steps in a row, for an unlock: `read_files`, then `decrypt`.
+    /// All three steps in a row, for an unlock: `read_files`, `wait_challenge`, then `decrypt`.
     async fn open_database(
         self: &Arc<Self>,
         path: &Path,
         keyfile: Option<&Path>,
+        hwkey: Option<HwKeySpec>,
+        may_block: bool,
         key: KeyMaterial,
         epoch: u64,
     ) -> Result<Opened, OpenError> {
-        let (opener, stamp) = self.read_files(path, keyfile, epoch).await?;
+        let (opener, stamp) = self.read_files(path, keyfile, hwkey, may_block, epoch).await?;
+        let (opener, _serial) = self.wait_challenge(opener, epoch).await?;
         self.decrypt(opener, stamp, key, epoch).await
     }
 
@@ -727,7 +790,7 @@ impl Daemon {
     }
 
     pub fn is_async(cmd: &str) -> bool {
-        matches!(cmd, "unlock" | "quickUnlock" | "act" | "pickFile" | "search")
+        matches!(cmd, "unlock" | "quickUnlock" | "act" | "pickFile" | "search" | "listHardwareKeys")
     }
 
     /// Commands that may take a while; replies can overtake each other.
@@ -743,8 +806,34 @@ impl Daemon {
             "act" => self.act(parsed(line)?).await,
             "search" => self.search(parsed(line)?).await,
             "pickFile" => self.pick_file(parsed(line)?).await,
+            "listHardwareKeys" => self.list_hardware_keys().await,
             other => Err(ApiError::new("unknown_command", format!("Unknown command {other}"))),
         }
+    }
+
+    async fn list_hardware_keys(self: &Arc<Self>) -> Reply {
+        let child = tokio::process::Command::new("/proc/self/exe")
+            .arg0("omakeepickd")
+            .arg("list-hwkeys")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .output();
+        let out = tokio::time::timeout(LIST_HWKEYS_TIMEOUT, child)
+            .await
+            .map_err(|_| ApiError::new("hwkey_timeout", "Scanning hardware keys timed out"))?
+            .map_err(|e| ApiError::new("hwkey_error", format!("Cannot scan hardware keys: {e}")))?;
+        if !out.status.success() {
+            let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(ApiError::new(
+                "hwkey_error",
+                if msg.is_empty() { "Cannot scan hardware keys".into() } else { msg },
+            ));
+        }
+        let value: Value = serde_json::from_slice(&out.stdout)
+            .map_err(|e| ApiError::new("hwkey_error", format!("Invalid hardware key report: {e}")))?;
+        ok_with(value)
     }
 
     /// How long a search takes goes by the text in the database. It is done a step at a time
@@ -862,11 +951,12 @@ impl Daemon {
             return Some(open);
         }
         let path = open.path.clone();
-        core.store.remember(&path, open.keyfile.as_deref());
+        core.store.remember(&path, open.keyfile.as_deref(), open.hwkey);
         core.store.prune_usage(&path, |uuid| open.indexed(uuid).is_some());
         core.open_stamp = Some(stamp);
         core.watcher = None;
         core.session.clear();
+        core.touch_required = false;
         core.open = Some(open);
         core.locked = None;
         core.lock_reason = None;
@@ -883,32 +973,37 @@ impl Daemon {
             None | Some("") => None,
             Some(k) => Some(absolute(k, "key file")?),
         };
+        let hwkey = a.hardware_key;
+        if let Some(hw) = hwkey {
+            hw.validate().map_err(ApiError::bad_request)?;
+        }
         let pin = a.pin.filter(|p| !p.is_empty());
         if let Some(pin) = &pin {
             quickunlock::validate_pin(pin).map_err(ApiError::bad_request)?;
         }
-        if a.password.is_empty() && keyfile.is_none() {
+        if a.password.is_empty() && keyfile.is_none() && hwkey.is_none() {
             return Err(VaultError::no_credentials().into());
         }
         let epoch = self.begin_busy()?;
         let _inflight = self.inflight.hold();
         #[cfg(debug_assertions)]
         let _ = tokio::task::spawn_blocking(|| test_hold("OMAKEEPICK_TEST_HOLD")).await;
-        // The password alone. The key file is read by the helper, before it is given this, and
-        // comes back from it joined with the password. Nothing here waits on a file.
-        let key = KeyMaterial::from_password(a.password);
-        let result = match self.open_database(&path, keyfile.as_deref(), key, epoch).await {
+        // The password alone. The key file is read and any hardware key is challenged by the
+        // helper before it is given this, and both come back joined with the password.
+        let key = KeyMaterial::from_password(a.password).with_hwkey(hwkey);
+        let result = match self.open_database(&path, keyfile.as_deref(), hwkey, true, key, epoch).await {
             // Locked in the instant after the helper finished: stop before the PIN work.
             Ok(_) if !self.still(epoch) => Err(OpenError::Cancelled),
             Ok(Opened { db, index, key, stamp }) => {
                 let (p, k) = (path.clone(), keyfile);
+                let resolved_hwkey = key.hwkey();
                 // The PIN's own Argon2id: fixed-cost work in memory.
                 tokio::task::spawn_blocking(move || -> Result<OpenDb, VaultError> {
                     let quick = pin
                         .map(|pin| QuickBlob::seal(&pin, &key, p.as_os_str().as_bytes()))
                         .transpose()
                         .map_err(VaultError::Io)?;
-                    Ok(OpenDb::with_index(p, k, key, quick, db, index))
+                    Ok(OpenDb::with_index(p, k, resolved_hwkey, key, quick, db, index))
                 })
                 .await
                 .unwrap_or_else(|e| Err(VaultError::Io(format!("Unlock task failed: {e}"))))
@@ -929,12 +1024,18 @@ impl Daemon {
                 ok()
             }
             Err(OpenError::Cancelled) => {
-                self.core().busy = false;
+                let mut core = self.core();
+                core.busy = false;
+                core.touch_required = false;
+                drop(core);
                 self.emit_state();
                 Err(Self::cancelled())
             }
             Err(OpenError::Vault(err)) => {
-                self.core().busy = false;
+                let mut core = self.core();
+                core.busy = false;
+                core.touch_required = false;
+                drop(core);
                 self.emit_state();
                 Err(err.into())
             }
@@ -963,8 +1064,8 @@ impl Daemon {
         let _inflight = self.inflight.hold();
         self.emit_state();
         let p = path.clone();
-        // The PIN check is a fixed-cost Argon2id of our own; the database's derivation, whose
-        // cost the file dictates, runs in the helper.
+        // The PIN check is a fixed-cost Argon2id of our own; the hardware key challenge and the
+        // database's derivation run in the helper.
         let worker = tokio::task::spawn_blocking(move || {
             test_hold("OMAKEEPICK_TEST_HOLD");
             let key = blob.open(&a.pin, p.as_os_str().as_bytes());
@@ -979,15 +1080,20 @@ impl Daemon {
                 return Err(ApiError::new("failed", format!("Quick unlock failed: {e}")));
             }
         };
-        // The key the PIN released is complete (it holds the key file's contents), so the
-        // helper is given no key file to read.
+        // The key the PIN released holds the password and key file bytes, plus the hardware key
+        // selector (never a cached HMAC response), so quick unlock always requires the physical
+        // hardware key.
         let opened = match key {
-            Some(key) => Some(self.open_database(&path, None, key, epoch).await),
+            Some(key) => {
+                let hwkey = key.hwkey();
+                Some(self.open_database(&path, None, hwkey, true, key, epoch).await)
+            }
             None => None,
         };
         match opened {
             Some(Ok(Opened { db, index, key, stamp })) => {
-                let open = OpenDb::with_index(path, keyfile, key, Some(blob), db, index);
+                let resolved_hwkey = key.hwkey();
+                let open = OpenDb::with_index(path, keyfile, resolved_hwkey, key, Some(blob), db, index);
                 if let Some(rejected) = self.install(open, stamp, epoch) {
                     // A lock that keeps quick unlock (screen, idle, manual) gets the PIN key
                     // back; sleep and close have wiped it.
@@ -1008,6 +1114,7 @@ impl Daemon {
                 // install.
                 let mut core = self.core();
                 core.busy = false;
+                core.touch_required = false;
                 core.restore_quick(blob, epoch);
                 drop(core);
                 self.emit_state();
@@ -1016,11 +1123,20 @@ impl Daemon {
             Some(Err(OpenError::Vault(err))) => {
                 let mut core = self.core();
                 core.busy = false;
-                // A file that could not be read or is not whole (unmounted, caught mid-save)
-                // keeps the PIN key; a file that no longer opens with the stored key does not.
-                // A wrong key is never a format error: the header is checked before the key
-                // is used, and what the key decrypts is checked against it.
-                if matches!(err, VaultError::Io(_) | VaultError::NotFound(_) | VaultError::Format(_)) {
+                core.touch_required = false;
+                // A file that could not be read or is not whole (unmounted, caught mid-save),
+                // or a hardware key that is unplugged or timed out, keeps the PIN key; a file
+                // that no longer opens with the stored key does not.
+                if matches!(
+                    err,
+                    VaultError::Io(_)
+                        | VaultError::NotFound(_)
+                        | VaultError::Format(_)
+                        | VaultError::HwKeyNotFound(_)
+                        | VaultError::HwKeyTimeout(_)
+                        | VaultError::HwKey(_)
+                        | VaultError::HwKeyWouldBlock
+                ) {
                     core.restore_quick(blob, epoch);
                 }
                 drop(core);
@@ -1213,15 +1329,17 @@ impl Daemon {
             .ok_or_else(|| ApiError::new("cancelled", "No file chosen"))?;
         let keyfile =
             (kind == portal::FileKind::Database).then(|| self.core().store.keyfile_for(&path)).flatten();
-        ok_with(json!({"path": path, "keyfile": keyfile}))
+        let hwkey =
+            (kind == portal::FileKind::Database).then(|| self.core().store.hwkey_for(&path)).flatten();
+        ok_with(json!({"path": path, "keyfile": keyfile, "hardwareKey": hwkey}))
     }
 
     /// Re-reads the database after it changed on disk (e.g. a Syncthing update).
     pub async fn reload(self: &Arc<Self>) {
-        let (path, previous, epoch) = {
+        let (path, previous, hwkey, epoch) = {
             let core = self.core();
             let Some(open) = &core.open else { return };
-            (open.path.clone(), core.open_stamp, core.epoch)
+            (open.path.clone(), core.open_stamp, open.hwkey, core.epoch)
         };
         let _inflight = self.inflight.hold();
         let mut last_error = None;
@@ -1234,7 +1352,8 @@ impl Daemon {
                     () = self.locked_since(epoch) => return,
                 }
             }
-            let (opener, stamp) = match self.read_files(&path, None, epoch).await {
+            // Non-blocking: never hang or flash a touch-required hardware key in the background.
+            let (opener, stamp) = match self.read_files(&path, None, hwkey, false, epoch).await {
                 Ok(read) => read,
                 // Locked meanwhile: the helper was killed, and this copy would be stale anyway.
                 Err(OpenError::Cancelled) => return,
@@ -1251,8 +1370,28 @@ impl Daemon {
                 return;
             }
             seen = Some(stamp);
-            // The key is taken only now that the file is read, so this task never waits on a
-            // file with it in hand.
+            let (opener, _serial) = match self.wait_challenge(opener, epoch).await {
+                Ok(res) => res,
+                Err(OpenError::Cancelled) => return,
+                Err(OpenError::Vault(err @ (VaultError::HwKeyWouldBlock | VaultError::HwKeyNotFound(_)))) => {
+                    eprintln!("omakeepickd: reload skipped: {err}");
+                    if !self.still(epoch) {
+                        return;
+                    }
+                    self.core().open_stamp = Some(stamp);
+                    self.notice(
+                        "warning",
+                        "The database changed on disk; lock and unlock with your hardware key to reload",
+                    );
+                    return;
+                }
+                Err(OpenError::Vault(e)) => {
+                    last_error = Some(e);
+                    continue;
+                }
+            };
+            // The key is taken only now that the file is read and any challenge is done, so this
+            // task never waits on a file or device with it in hand.
             let key = {
                 let core = self.core();
                 match &core.open {

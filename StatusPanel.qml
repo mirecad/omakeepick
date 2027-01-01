@@ -169,6 +169,11 @@ KeyboardPanel {
           value: panel.daemonState.keyfile ? Model.displayPath(panel.daemonState.keyfile, panel.home) : "None"
         }
         InfoPair {
+          visible: panel.daemonState.hardwareKey !== null
+          label: "Hardware key"
+          value: Model.hardwareKeySummary(panel.daemonState.hardwareKey)
+        }
+        InfoPair {
           visible: panel.phaseKey === "unlocked"
           label: "Entries"
           value: String(panel.daemonState.entryCount)

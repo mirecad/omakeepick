@@ -10,10 +10,12 @@ function state(overrides = {}) {
     event: "state",
     phase: "unlocked",
     busy: false,
+    touchRequired: false,
     quickUnlock: false,
     pinAttemptsLeft: 0,
     db: "/home/me/Secrets.kdbx",
     keyfile: null,
+    hardwareKey: null,
     dbName: "Secrets",
     entryCount: 245,
     lockAt: 1761400000000,
@@ -31,7 +33,9 @@ test("Qt key and modifier values match Qt's enums", () => {
   assert.equal(KEYS.Enter, 0x01000005)
   assert.equal(KEYS.Down, 0x01000015)
   assert.equal(KEYS.B, "B".charCodeAt(0))
+  assert.equal(KEYS.R, "R".charCodeAt(0))
   assert.equal(KEYS.T, "T".charCodeAt(0))
+  assert.equal(KEYS.Y, "Y".charCodeAt(0))
   assert.equal(MODS.Control, 0x04000000)
   assert.equal(MODS.Keypad, 0x20000000)
 })
@@ -98,6 +102,8 @@ test("form keys cover submit, field switching and the file pickers", () => {
   assert.equal(c(KEYS.Tab, MODS.Shift), "previous")
   assert.equal(c(KEYS.O, MODS.Control), "pickDatabase")
   assert.equal(c(KEYS.K, MODS.Control), "pickKeyfile")
+  assert.equal(c(KEYS.Y, MODS.Control), "cycleHardwareKey")
+  assert.equal(c(KEYS.R, MODS.Control), "refreshHardwareKeys")
   assert.equal(c(KEYS.U, MODS.Control), "clearField")
   assert.equal(c(0x41, 0), "")
   assert.equal(c(KEYS.O, 0), "")
@@ -198,8 +204,13 @@ test("state events normalise to safe defaults", () => {
   const s = Model.normalizeState(state({ keyfile: null, lockReason: null, lockAt: null }))
   assert.equal(s.phase, "unlocked")
   assert.equal(s.keyfile, "")
+  assert.equal(s.hardwareKey, null)
+  assert.equal(s.touchRequired, false)
   assert.equal(s.lockReason, "")
   assert.equal(s.lockAt, 0)
+  const hw = Model.normalizeState(state({ hardwareKey: { serial: 12345678, slot: 2 }, touchRequired: true }))
+  assert.deepEqual(hw.hardwareKey, { serial: 12345678, slot: 2 })
+  assert.equal(hw.touchRequired, true)
   assert.equal(Model.normalizeState({ phase: "bogus" }).phase, "closed")
   assert.equal(Model.normalizeState({ phase: "locked", db: "/a/My Vault.kdbx" }).dbName, "My Vault")
   assert.equal(Model.normalizeState(null).phase, "closed")
@@ -239,7 +250,10 @@ test("daemon candidates prefer an override, then bin/, then cargo builds", () =>
 // ------------------------------------------------------------- messages
 
 test("error text prefers the daemon's message, then a friendly default", () => {
-  assert.equal(Model.errorText({ ok: false, error: "bad_credentials" }), "Wrong password or key file")
+  assert.equal(Model.errorText({ ok: false, error: "bad_credentials" }), "Wrong password, key file or hardware key")
+  assert.equal(Model.errorText({ ok: false, error: "hwkey_not_found" }), "Hardware key is not connected")
+  assert.equal(Model.errorText({ ok: false, error: "hwkey_timeout" }), "Hardware key timed out waiting for touch")
+  assert.equal(Model.errorText({ ok: false, error: "hwkey_error" }), "Hardware key error")
   assert.equal(Model.errorText({ ok: false, error: "tool_missing", message: "wtype is not installed" }), "wtype is not installed")
   assert.equal(Model.errorText({ ok: false, error: "never_heard_of_it" }), "Something went wrong")
   assert.equal(Model.errorText({ ok: false, error: "cancelled" }), "")
@@ -248,7 +262,10 @@ test("error text prefers the daemon's message, then a friendly default", () => {
 
 test("notification error text never carries the daemon's free-form message", () => {
   assert.equal(Model.notificationErrorText({ ok: false, error: "failed", message: "Cannot read /home/me/Secrets.kdbx" }), "Something went wrong")
-  assert.equal(Model.notificationErrorText({ ok: false, error: "bad_credentials", message: "whatever" }), "Wrong password or key file")
+  assert.equal(Model.notificationErrorText({ ok: false, error: "bad_credentials", message: "whatever" }), "Wrong password, key file or hardware key")
+  assert.equal(Model.notificationErrorText({ ok: false, error: "hwkey_not_found", message: "Hardware key 12345678 is not connected" }), "Hardware key is not connected")
+  assert.equal(Model.notificationErrorText({ ok: false, error: "hwkey_timeout", message: "custom timeout" }), "Hardware key timed out waiting for touch")
+  assert.equal(Model.notificationErrorText({ ok: false, error: "hwkey_error", message: "libusb detail" }), "Hardware key error")
   assert.equal(Model.notificationErrorText({ ok: false, error: "cancelled" }), "Something went wrong")
   assert.equal(Model.notificationText("x".repeat(300)).length, 200)
 })
@@ -342,10 +359,58 @@ test("bar tooltip and glyph follow the phase", () => {
 test("IPC status is plain, secret-free JSON", () => {
   const status = Model.publicStatus(true, Model.normalizeState(state()))
   assert.deepEqual(Object.keys(status).sort(), [
-    "busy", "connected", "db", "dbName", "entryCount", "keyfile", "lockAt", "lockReason", "phase", "quickUnlock"
+    "busy", "connected", "db", "dbName", "entryCount", "hardwareKey", "keyfile", "lockAt", "lockReason", "phase", "quickUnlock", "touchRequired"
   ])
   assert.equal(status.phase, "unlocked")
+  assert.equal(status.hardwareKey, null)
+  assert.equal(status.touchRequired, false)
   assert.equal(Model.publicStatus(false, null).phase, "offline")
+})
+
+test("hardware key helpers normalize, label and cycle slots", () => {
+  assert.equal(Model.normalizeHardwareKey(null), null)
+  assert.equal(Model.normalizeHardwareKey({ serial: 1, slot: 3 }), null)
+  assert.deepEqual(Model.normalizeHardwareKey({ serial: "12345678", slot: 2 }), { serial: 12345678, slot: 2 })
+  assert.deepEqual(Model.normalizeHardwareKey({ serial: 0x100000000, slot: 1 }), { serial: null, slot: 1 })
+  assert.deepEqual(Model.normalizeHardwareKey({ slot: 1 }), { serial: null, slot: 1 })
+
+  const detected = Model.normalizeDetectedKeys([
+    { serial: 12345678, slot: 1, name: "YubiKey 5", transport: "usb", touch: false },
+    { serial: 12345678, slot: 2, name: "YubiKey 5", transport: "usb", touch: true },
+    { serial: 0, slot: 1, name: "bad" }
+  ])
+  assert.equal(detected.length, 2)
+  assert.equal(Model.hardwareKeyLabel(null, detected, false, false), "No hardware key")
+  assert.equal(Model.hardwareKeyLabel(null, [], true, false), "Hardware key (permission denied)")
+  assert.equal(Model.hardwareKeyLabel({ serial: 12345678, slot: 2 }, detected, false, false), "YubiKey 5 [12345678] · Slot 2 · Touch")
+  assert.equal(
+    Model.hardwareKeyLabel({ serial: 999, slot: 2 }, detected, false, false),
+    "Key [999] not connected — detected [12345678] · Slot 2 (Ctrl+Y or click to switch)"
+  )
+  assert.equal(
+    Model.hardwareKeyLabel({ serial: 999, slot: 1 }, [], false, false),
+    "Hardware key [999] · Slot 1 (not connected)"
+  )
+  assert.equal(Model.hardwareKeyLabel({ serial: 999, slot: 1 }, detected, false, true), "Hardware key [999] · Slot 1")
+  assert.equal(
+    Model.hardwareKeyMismatchHint({ serial: 999, slot: 2 }, detected, false),
+    "Detected [12345678] · Slot 2 — press Ctrl+Y or click to switch"
+  )
+  assert.equal(Model.hardwareKeyMismatchHint({ serial: 12345678, slot: 2 }, detected, false), "")
+  assert.equal(Model.hardwareKeyMismatchHint({ serial: 999, slot: 2 }, [], false), "")
+  assert.equal(Model.hardwareKeyMismatchHint({ serial: 999, slot: 2 }, detected, true), "")
+  assert.equal(Model.hardwareKeySummary({ serial: 12345678, slot: 2 }), "[12345678] · Slot 2")
+  assert.equal(Model.hardwareKeySummary({ serial: null, slot: 1 }), "Slot 1")
+
+  assert.deepEqual(Model.nextHardwareKey(null, detected), { serial: 12345678, slot: 1 })
+  assert.deepEqual(Model.nextHardwareKey({ serial: 12345678, slot: 1 }, detected), { serial: 12345678, slot: 2 })
+  assert.equal(Model.nextHardwareKey({ serial: 12345678, slot: 2 }, detected), null)
+  assert.deepEqual(
+    Model.nextHardwareKey({ serial: 999, slot: 2 }, detected),
+    { serial: 12345678, slot: 2 },
+    "switching from a missing key prefers the same slot on a detected key"
+  )
+  assert.equal(Model.nextHardwareKey(null, []), null)
 })
 
 test("paths shorten under home", () => {

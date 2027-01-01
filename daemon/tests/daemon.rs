@@ -1697,3 +1697,275 @@ fn entries_used_since_the_unlock_come_first() {
     act(&mut conn, "gitea", "copyPassword");
     assert_eq!(titles(&mut conn)[0], "Gitea home server");
 }
+
+#[cfg(debug_assertions)]
+mod hwkey_tests {
+    use super::*;
+    use hmac::{Hmac, Mac};
+    use sha1::Sha1;
+
+    const SECRET_HEX: &str = "00112233445566778899aabbccddeeff00112233";
+    const SECRET_BYTES: [u8; 20] = [
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00,
+        0x11, 0x22, 0x33,
+    ];
+
+    fn virtual_hmac(seed: &[u8]) -> [u8; 20] {
+        let padded = omakeepickd::hwkey::pad_challenge_pkcs7(seed).unwrap();
+        let pad = padded[63];
+        let mut len = 64;
+        while len > 0 && padded[len - 1] == pad {
+            len -= 1;
+        }
+        let mut mac = Hmac::<Sha1>::new_from_slice(&SECRET_BYTES).unwrap();
+        mac.update(&padded[..len]);
+        mac.finalize().into_bytes().into()
+    }
+
+    fn write_hwkey_cfg(path: &Path, entries: Value) {
+        std::fs::write(path, serde_json::to_string(&entries).unwrap()).unwrap();
+    }
+
+    fn make_fifo(path: &Path) {
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    }
+
+    fn both_slots_cfg(touch_fifo: &Path, present: bool) -> Value {
+        json!([
+            {
+                "serial": 12345678,
+                "slot": 1,
+                "name": "Virtual YubiKey 5",
+                "secretHex": SECRET_HEX,
+                "present": present
+            },
+            {
+                "serial": 12345678,
+                "slot": 2,
+                "name": "Virtual YubiKey 5",
+                "secretHex": SECRET_HEX,
+                "touchFifo": touch_fifo,
+                "present": present
+            }
+        ])
+    }
+
+    fn start_with_hwkey(env: &Env, cfg_path: &Path) -> (Daemon, Conn) {
+        let mut serve = env.command(&["serve"]);
+        serve.env("OMAKEEPICK_TEST_HWKEY", cfg_path);
+        let daemon = env.serve_with(serve);
+        let mut conn = env.connect();
+        assert_eq!(conn.read()["event"], "state");
+        (daemon, conn)
+    }
+
+    fn write_kdbx4_hw(path: &Path, title: &str, password: Option<&str>, salt: [u8; 32]) {
+        std::fs::write(
+            path,
+            kdbx4::with_credentials(title, password, None, Some(&virtual_hmac(&salt)), salt, true),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn lists_hardware_keys_and_reports_permission_denied() {
+        let env = Env::new();
+        let cfg_path = env.dir.path().join("hwkeys.json");
+        let touch_fifo = env.dir.path().join("touch.fifo");
+        make_fifo(&touch_fifo);
+        write_hwkey_cfg(&cfg_path, both_slots_cfg(&touch_fifo, true));
+
+        let (_daemon, mut conn) = start_with_hwkey(&env, &cfg_path);
+        let list = conn.request("listHardwareKeys", json!({}));
+        assert_eq!(list["ok"], true, "{list}");
+        assert_eq!(list["permissionDenied"], false);
+        assert_eq!(list["connectedDevices"], 1);
+        assert_eq!(list["keys"].as_array().unwrap().len(), 2);
+        assert_eq!(list["keys"][0]["touch"], false);
+        assert_eq!(list["keys"][1]["touch"], true);
+
+        write_hwkey_cfg(
+            &cfg_path,
+            json!([{
+                "serial": 12345678,
+                "slot": 1,
+                "secretHex": SECRET_HEX,
+                "present": true,
+                "permissionDenied": true
+            }]),
+        );
+        let denied = conn.request("listHardwareKeys", json!({}));
+        assert_eq!(denied["ok"], true);
+        assert_eq!(denied["permissionDenied"], true);
+        assert_eq!(denied["connectedDevices"], 1);
+        assert_eq!(denied["keys"], json!([]));
+    }
+
+    #[test]
+    fn unlocks_reloads_and_remembers_a_passive_hardware_key() {
+        let env = Env::new();
+        let cfg_path = env.dir.path().join("hwkeys.json");
+        let touch_fifo = env.dir.path().join("touch.fifo");
+        make_fifo(&touch_fifo);
+        write_hwkey_cfg(&cfg_path, both_slots_cfg(&touch_fifo, true));
+
+        let mut salt = [0x33u8; 32];
+        salt[31] = 0x20;
+        let db = env.dir.path().join("Vault1.kdbx");
+        write_kdbx4_hw(&db, "PassiveOne", Some(PASSWORD), salt);
+
+        let (_daemon, mut conn) = start_with_hwkey(&env, &cfg_path);
+        let ok = conn.request(
+            "unlock",
+            json!({
+                "db": db,
+                "keyfile": null,
+                "hardwareKey": {"serial": 12345678, "slot": 1},
+                "password": PASSWORD,
+                "pin": null
+            }),
+        );
+        assert_eq!(ok["ok"], true, "{ok}");
+        assert_eq!(conn.state()["hardwareKey"], json!({"serial": 12345678, "slot": 1}));
+        assert_eq!(conn.request("search", json!({"query": "Passive"}))["entries"][0]["title"], "PassiveOne");
+
+        let persisted: Value =
+            serde_json::from_str(&std::fs::read_to_string(env.dir.path().join("state/state.json")).unwrap())
+                .unwrap();
+        assert_eq!(persisted["hardwareKeys"][db.to_str().unwrap()], json!({"serial": 12345678, "slot": 1}));
+
+        write_kdbx4_hw(&db, "PassiveReloaded", Some(PASSWORD), [0x55u8; 32]);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let reply = conn.request("search", json!({"query": "PassiveReloaded"}));
+            let title =
+                reply["entries"].as_array().and_then(|arr| arr.first()).and_then(|e| e["title"].as_str());
+            if title == Some("PassiveReloaded") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "passive hwkey reload did not happen");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    #[test]
+    fn quick_unlock_always_requires_the_hardware_key() {
+        let env = Env::new();
+        let cfg_path = env.dir.path().join("hwkeys.json");
+        let touch_fifo = env.dir.path().join("touch.fifo");
+        make_fifo(&touch_fifo);
+        write_hwkey_cfg(&cfg_path, both_slots_cfg(&touch_fifo, true));
+
+        let mut salt = [0x33u8; 32];
+        salt[31] = 0x20;
+        let db = env.dir.path().join("Vault1.kdbx");
+        write_kdbx4_hw(&db, "PassiveOne", Some(PASSWORD), salt);
+
+        let (_daemon, mut conn) = start_with_hwkey(&env, &cfg_path);
+        let ok = conn.request(
+            "unlock",
+            json!({
+                "db": db,
+                "keyfile": null,
+                "hardwareKey": {"serial": 12345678, "slot": 1},
+                "password": PASSWORD,
+                "pin": "2468"
+            }),
+        );
+        assert_eq!(ok["ok"], true, "{ok}");
+        assert_eq!(conn.request("lock", json!({"reason": "manual"}))["ok"], true);
+
+        write_hwkey_cfg(&cfg_path, both_slots_cfg(&touch_fifo, false));
+        let missing = conn.request("quickUnlock", json!({"pin": "2468"}));
+        assert_eq!(missing["error"], "hwkey_not_found", "{missing}");
+        let st = conn.state();
+        assert_eq!(st["quickUnlock"], true, "unplugged hwkey must preserve quick unlock");
+        assert_eq!(st["pinAttemptsLeft"], 3);
+
+        write_hwkey_cfg(&cfg_path, both_slots_cfg(&touch_fifo, true));
+        assert_eq!(conn.request("quickUnlock", json!({"pin": "2468"}))["ok"], true);
+    }
+
+    #[test]
+    fn touch_hardware_key_unlocks_cancels_on_lock_and_warns_on_reload() {
+        let env = Env::new();
+        let cfg_path = env.dir.path().join("hwkeys.json");
+        let touch_fifo = env.dir.path().join("touch.fifo");
+        make_fifo(&touch_fifo);
+        write_hwkey_cfg(&cfg_path, both_slots_cfg(&touch_fifo, true));
+
+        let mut salt = [0x33u8; 32];
+        salt[31] = 0x20;
+        let db = env.dir.path().join("Vault2.kdbx");
+        write_kdbx4_hw(&db, "TouchOnly", None, salt);
+
+        let (_daemon, mut conn) = start_with_hwkey(&env, &cfg_path);
+        let id = conn.send(
+            "unlock",
+            json!({
+                "db": db,
+                "keyfile": null,
+                "hardwareKey": {"serial": 12345678, "slot": 2},
+                "password": "",
+                "pin": "1357"
+            }),
+        );
+        conn.wait_event("touchRequired=true", |e| e["event"] == "state" && e["touchRequired"] == true);
+        std::fs::write(&touch_fifo, "touch\n").unwrap();
+        assert_eq!(conn.reply(id)["ok"], true);
+        assert_eq!(conn.state()["touchRequired"], false);
+        assert_eq!(conn.request("search", json!({"query": "Touch"}))["entries"][0]["title"], "TouchOnly");
+
+        let persisted: Value =
+            serde_json::from_str(&std::fs::read_to_string(env.dir.path().join("state/state.json")).unwrap())
+                .unwrap();
+        assert_eq!(persisted["hardwareKeys"][db.to_str().unwrap()], json!({"serial": 12345678, "slot": 2}));
+
+        // Background reload on touch-required Slot 2 does not block or flash: emits a warning.
+        write_kdbx4_hw(&db, "TouchNew", None, [0x66u8; 32]);
+        let notice =
+            conn.wait_event("reload warning notice", |e| e["event"] == "notice" && e["level"] == "warning");
+        assert!(notice["message"].as_str().unwrap().contains("hardware key"), "{notice}");
+        assert_eq!(conn.request("search", json!({"query": "Touch"}))["entries"][0]["title"], "TouchOnly");
+
+        // Quick unlock on touch-required Slot 2 waits for touch and cancels cleanly on lock.
+        assert_eq!(conn.request("lock", json!({"reason": "manual"}))["ok"], true);
+        let qid = conn.send("quickUnlock", json!({"pin": "1357"}));
+        conn.wait_event("touchRequired on quickUnlock", |e| {
+            e["event"] == "state" && e["touchRequired"] == true
+        });
+        assert_eq!(conn.request("lock", json!({"reason": "manual"}))["ok"], true);
+        assert_eq!(conn.reply(qid)["error"], "cancelled");
+        let st = conn.state();
+        assert_eq!(st["touchRequired"], false);
+        assert_eq!(st["quickUnlock"], true, "manual lock keeps quick unlock");
+    }
+
+    #[test]
+    fn mismatched_hardware_key_serial_reports_detected_key() {
+        let env = Env::new();
+        let cfg_path = env.dir.path().join("hwkeys.json");
+        let touch_fifo = env.dir.path().join("unused.fifo");
+        write_hwkey_cfg(&cfg_path, both_slots_cfg(&touch_fifo, true));
+
+        let db = env.dir.path().join("VaultMismatch.kdbx");
+        write_kdbx4_hw(&db, "Entry", Some("pass"), [0x44u8; 32]);
+
+        let (_daemon, mut conn) = start_with_hwkey(&env, &cfg_path);
+        let reply = conn.request(
+            "unlock",
+            json!({
+                "db": db,
+                "keyfile": null,
+                "hardwareKey": {"serial": 99999999, "slot": 2},
+                "password": "pass"
+            }),
+        );
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["error"], "hwkey_not_found");
+        let msg = reply["message"].as_str().unwrap();
+        assert!(msg.contains("99999999"), "expected missing serial in message: {msg}");
+        assert!(msg.contains("12345678"), "expected detected serial in message: {msg}");
+    }
+}

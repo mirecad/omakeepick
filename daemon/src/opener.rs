@@ -10,23 +10,29 @@
 //! and the two of them keep to an order in which nobody waits on a file with a credential in
 //! hand:
 //!
-//! 1. The daemon sends the paths of the database and the key file. Nothing secret.
-//! 2. The child reads both files, checks the database header, and answers with the database
-//!    file's stamp. This is the only step that touches the file system.
-//! 3. Only then does the daemon send the credentials. Until that moment they are in an async
+//! 1. The daemon sends the paths of the database and the key file, plus any hardware key selector
+//!    (slot and optional serial). Nothing secret.
+//! 2. The child reads both files, checks the database header, extracts any challenge seed, and
+//!    answers with the database file's stamp. This is the only step that touches the file system.
+//! 3. If a hardware key was requested, the child runs the HMAC-SHA1 challenge-response (reporting
+//!    `touchRequired` if the key waits for a physical touch) and replies with the resolved serial.
+//!    Still nothing secret has been sent by the daemon.
+//! 4. Only then does the daemon send the credentials. Until that moment they are in an async
 //!    task of the daemon, which a lock drops and wipes at once, whatever the child is stuck in.
-//! 4. The child derives the key, decrypts, and hands the database back together with the
-//!    credentials it ended up using (the password plus the key file it read). From step 3 on
+//! 5. The child derives the key, decrypts, and hands the database back together with the
+//!    credentials it ended up using (the password plus the key file it read). From step 4 on
 //!    it works in memory and on its two pipes only, so `SIGKILL` always ends it promptly.
 //!
-//! A lock, suspend, `quit` or a timeout kills the child at any step and the daemon waits for
+//! A lock, suspend, `quit` or a timeout stops the child at any step and the daemon waits for
 //! it to be reaped, which returns every page it held to the kernel before the sleep inhibitor
-//! is released. A child that the kernel will not kill is one stuck in step 2. It has been
-//! given nothing, and holds at most what it has read of the two files, which the kernel's
-//! page cache holds as well. The daemon stops waiting for such a child after a moment. After
-//! step 2 the child has no file open, so neither its work nor its exit can hang. The child
-//! dies with the daemon as well (`PR_SET_PDEATHSIG`), and a parser panic on a hostile file
-//! takes down the child, not the daemon.
+//! is released. While the child is in step 3 waiting on a hardware key, it gets `SIGTERM` first
+//! for [`SIGTERM_ABORT_GRACE`] so it can send the `0x8f` abort frame and reattach the kernel HID
+//! driver before falling back to `SIGKILL`. A child that the kernel will not kill is one stuck
+//! in step 2. It has been given nothing, and holds at most what it has read of the two files,
+//! which the kernel's page cache holds as well. The daemon stops waiting for such a child after
+//! a moment. After step 2 the child has no file open, so neither its work nor its exit can hang
+//! on the file system. The child dies with the daemon as well (`PR_SET_PDEATHSIG`), and a parser
+//! panic on a hostile file takes down the child, not the daemon.
 //!
 //! The `keepass` crate can only load a database from KDBX bytes, so the child hands the
 //! decrypted database back as one: re-encrypted under a random one-time key with a one-round
@@ -57,6 +63,8 @@ use std::os::fd::FromRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use keepass::config::{CompressionConfig, DatabaseVersion, InnerCipherConfig, KdfConfig, OuterCipherConfig};
 use keepass::{Database, DatabaseKey};
@@ -67,10 +75,26 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
-use crate::vault::{self, KeyMaterial, Stamp, VaultError};
+use crate::hwkey::{self, HwKeySpec};
+use crate::vault::{self, ChallengeKind, KeyMaterial, Stamp, VaultError};
 use crate::{harden, memory};
 
 const SECRET_LEN: usize = 32;
+
+const TAG_FILES_READ: u8 = 1;
+const TAG_TOUCH_REQUIRED: u8 = 2;
+const TAG_CHALLENGE_READY: u8 = 3;
+const TAG_HANDOVER: u8 = 4;
+
+/// Grace period given to a helper waiting on a hardware key after `SIGTERM`, so it can send the
+/// abort frame (`0x8f`) and reattach the kernel HID driver before we fall back to `SIGKILL`.
+const SIGTERM_ABORT_GRACE: Duration = Duration::from_millis(250);
+
+static CANCELLED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_sigterm(_sig: libc::c_int) {
+    CANCELLED.store(true, Ordering::Relaxed);
+}
 
 /// What the child reports on stderr when it fails: the error's code and message, so the
 /// daemon can rebuild the `VaultError` the in-process open would have returned.
@@ -87,9 +111,12 @@ impl From<&VaultError> for WireError {
             VaultError::NotFound(path) => path.to_string_lossy().into_owned(),
             VaultError::BadRequest(m)
             | VaultError::Keyfile(m)
+            | VaultError::HwKeyNotFound(m)
+            | VaultError::HwKeyTimeout(m)
+            | VaultError::HwKey(m)
             | VaultError::Format(m)
             | VaultError::Io(m) => m.clone(),
-            VaultError::BadCredentials => String::new(),
+            VaultError::BadCredentials | VaultError::HwKeyWouldBlock => String::new(),
         };
         WireError { code: err.code().to_string(), message }
     }
@@ -102,6 +129,10 @@ impl WireError {
             "not_found" => VaultError::NotFound(PathBuf::from(self.message)),
             "bad_credentials" => VaultError::BadCredentials,
             "keyfile_error" => VaultError::Keyfile(self.message),
+            "hwkey_not_found" => VaultError::HwKeyNotFound(self.message),
+            "hwkey_timeout" => VaultError::HwKeyTimeout(self.message),
+            "hwkey_error" => VaultError::HwKey(self.message),
+            "hwkey_would_block" => VaultError::HwKeyWouldBlock,
             "format_error" => VaultError::Format(self.message),
             "failed" => VaultError::Io(self.message),
             _ => return None,
@@ -159,22 +190,41 @@ macro_rules! out_of_room {
 /// [`out_of_room`] as the child reports it: one line, a [`WireError`].
 const OUT_OF_ROOM_REPORT: &str = concat!(r#"{"code":"format_error","message":""#, out_of_room!(), "\"}\n");
 
-/// `[len32][database path][len32][key file path]`: the first thing the daemon writes to the
-/// child's stdin. An empty key file path means there is none. No secrets.
-fn encode_request(path: &Path, keyfile: Option<&Path>) -> Vec<u8> {
+/// `[len32][database path][len32][key file path][hwkey_flags: u8]` optionally followed (if
+/// `hwkey_flags & 1 != 0`) by `[slot: u8][has_serial: u8][serial: u32 LE][may_block: u8]`.
+/// No secrets.
+fn encode_request(path: &Path, keyfile: Option<&Path>, hwkey: Option<HwKeySpec>, may_block: bool) -> Vec<u8> {
     let path = path.as_os_str().as_bytes();
     let keyfile = keyfile.map_or(&[][..], |k| k.as_os_str().as_bytes());
-    let mut out = Vec::with_capacity(8 + path.len() + keyfile.len());
+    let extra = if hwkey.is_some() { 7 } else { 0 };
+    let mut out = Vec::with_capacity(9 + path.len() + keyfile.len() + extra);
     for part in [path, keyfile] {
         out.extend_from_slice(&(part.len() as u32).to_le_bytes());
         out.extend_from_slice(part);
     }
+    if let Some(hw) = hwkey {
+        out.push(1);
+        out.push(hw.slot);
+        out.push(u8::from(hw.serial.is_some()));
+        out.extend_from_slice(&hw.serial.unwrap_or(0).to_le_bytes());
+        out.push(u8::from(may_block));
+    } else {
+        out.push(0);
+    }
     out
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Request {
+    path: PathBuf,
+    keyfile: Option<PathBuf>,
+    hwkey: Option<HwKeySpec>,
+    may_block: bool,
 }
 
 /// Reads exactly one request and nothing after it: the credentials follow on the same pipe,
 /// later.
-fn read_request(input: &mut impl Read) -> std::io::Result<(PathBuf, Option<PathBuf>)> {
+fn read_request(input: &mut impl Read) -> std::io::Result<Request> {
     let mut part = || -> std::io::Result<PathBuf> {
         let mut len = [0u8; 4];
         input.read_exact(&mut len)?;
@@ -188,7 +238,22 @@ fn read_request(input: &mut impl Read) -> std::io::Result<(PathBuf, Option<PathB
     };
     let path = part()?;
     let keyfile = part()?;
-    Ok((path, (!keyfile.as_os_str().is_empty()).then_some(keyfile)))
+    let mut flags = [0u8; 1];
+    input.read_exact(&mut flags)?;
+    let (hwkey, may_block) = if flags[0] & 1 != 0 {
+        let mut meta = [0u8; 7];
+        input.read_exact(&mut meta)?;
+        let slot = meta[0];
+        if slot != 1 && slot != 2 {
+            return Err(std::io::Error::other("invalid hardware key slot"));
+        }
+        let serial = (meta[1] != 0).then(|| u32::from_le_bytes([meta[2], meta[3], meta[4], meta[5]]));
+        let may_block = meta[6] != 0;
+        (Some(HwKeySpec { serial, slot }), may_block)
+    } else {
+        (None, false)
+    };
+    Ok(Request { path, keyfile: (!keyfile.as_os_str().is_empty()).then_some(keyfile), hwkey, may_block })
 }
 
 fn hex(bytes: &[u8]) -> Zeroizing<String> {
@@ -274,6 +339,8 @@ pub fn open_db_main() -> ExitCode {
         libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
         // Started as /proc/self/exe, which ps and top would list as "exe".
         libc::prctl(libc::PR_SET_NAME, c"omakeepickd".as_ptr(), 0, 0, 0);
+        // SIGTERM cancels an in-progress hardware key challenge cleanly (sending 0x8f abort).
+        libc::signal(libc::SIGTERM, handle_sigterm as *const () as libc::sighandler_t);
     }
     // Before anything is read. Without the limit this process does nothing at all.
     let limited = memory::limit(HELPER_MEMORY_BYTES, OUT_OF_ROOM_REPORT.as_bytes())
@@ -294,7 +361,8 @@ fn serve_request() -> Result<(), VaultError> {
     // them in buffers of their own, which nothing wipes, and a buffered stdin would read ahead.
     let mut stdin = ManuallyDrop::new(unsafe { File::from_raw_fd(0) });
     let mut stdout = ManuallyDrop::new(unsafe { File::from_raw_fd(1) });
-    let (path, keyfile) = read_request(&mut *stdin).map_err(io("Cannot read the request"))?;
+    let Request { path, keyfile, hwkey, may_block } =
+        read_request(&mut *stdin).map_err(io("Cannot read the request"))?;
 
     // Everything that touches the file system happens here, and it can take as long as the
     // file system likes. This process has not been given a credential yet. Both files are
@@ -302,12 +370,48 @@ fn serve_request() -> Result<(), VaultError> {
     // that could hang. The key file comes last: it is the one whose contents are a secret.
     test_hold("OMAKEEPICK_TEST_HOLD_READ");
     let (data, stamp) = vault::read_database(&path)?;
-    vault::check_header(&data)?;
+    let challenge_kind = vault::check_and_extract_challenge(&data)?;
     let keyfile = keyfile.as_deref().map(vault::read_keyfile).transpose()?;
-    stdout.write_all(&stamp.to_bytes()).map_err(io("Cannot answer"))?;
+    let mut files_read = [0u8; 1 + Stamp::BYTES];
+    files_read[0] = TAG_FILES_READ;
+    files_read[1..].copy_from_slice(&stamp.to_bytes());
+    stdout.write_all(&files_read).map_err(io("Cannot answer"))?;
 
-    // The daemon sends the credentials once it has seen the stamp: `[len32][key material]`.
-    // From here on this process only computes and uses its pipes, so a SIGKILL ends it at once.
+    // Run any hardware key challenge BEFORE asking the daemon for the master password, so
+    // nothing holds the password while waiting for a USB transfer or physical touch.
+    let (cr_response, resolved_hwkey) = if let Some(spec) = hwkey {
+        let seed = match &challenge_kind {
+            ChallengeKind::Kdbx4(seed) => {
+                if seed.is_empty() {
+                    return Err(VaultError::Format("the header is missing its key derivation seed".into()));
+                }
+                seed.as_slice()
+            }
+            ChallengeKind::Kdbx3 { master_seed, .. } => {
+                if master_seed.is_empty() {
+                    return Err(VaultError::Format("the header is missing its master seed".into()));
+                }
+                master_seed.as_slice()
+            }
+        };
+        let mut notify_touch = || {
+            let _ = stdout.write_all(&[TAG_TOUCH_REQUIRED]);
+        };
+        let (serial, resp) = hwkey::challenge(spec, seed, may_block, &CANCELLED, &mut notify_touch)?;
+        let mut ready = [0u8; 6];
+        ready[0] = TAG_CHALLENGE_READY;
+        ready[1] = 1;
+        ready[2..6].copy_from_slice(&serial.to_le_bytes());
+        stdout.write_all(&ready).map_err(io("Cannot answer"))?;
+        (Some(resp), Some(HwKeySpec { serial: Some(serial), slot: spec.slot }))
+    } else {
+        stdout.write_all(&[TAG_CHALLENGE_READY, 0, 0, 0, 0, 0]).map_err(io("Cannot answer"))?;
+        (None, None)
+    };
+
+    // The daemon sends the credentials once the files are read and any hardware key challenge
+    // is done: `[len32][key material]`. From here on this process only computes and uses its
+    // pipes, so a SIGKILL ends it at once.
     let mut len = [0u8; 4];
     stdin.read_exact(&mut len).map_err(io("Cannot read the credentials"))?;
     let len = u32::from_le_bytes(len) as usize;
@@ -324,16 +428,22 @@ fn serve_request() -> Result<(), VaultError> {
         Some(keyfile) => key.with_keyfile(keyfile),
         None => key,
     };
+    let key = match resolved_hwkey {
+        Some(hw) => key.with_hwkey(Some(hw)),
+        None => key,
+    };
     if key.is_empty() {
         return Err(VaultError::no_credentials());
     }
     test_hold("OMAKEEPICK_TEST_HOLD_KDF");
-    let db = vault::parse_database(&data, &key)?;
+    let db = vault::parse_database_with_response(&data, &key, cr_response.as_ref())?;
+    drop(cr_response);
     drop(data);
     let sealed = seal(db, &key)?;
     drop(key);
     stdout
-        .write_all(&(sealed.len() as u64).to_le_bytes())
+        .write_all(&[TAG_HANDOVER])
+        .and_then(|()| stdout.write_all(&(sealed.len() as u64).to_le_bytes()))
         .and_then(|()| stdout.write_all(&sealed))
         .map_err(io("Cannot hand over the database"))
 }
@@ -343,20 +453,36 @@ pub struct Opener {
     child: Child,
     /// Open until the credentials are sent.
     stdin: Option<ChildStdin>,
+    /// Whether this request includes a hardware key challenge.
+    has_hwkey: bool,
+    /// Whether the files have been read (after which the helper may talk to a hardware key).
+    files_read: bool,
     /// Whether the credentials were sent, or were being sent.
     given: bool,
     /// Resolves when the child has read the files.
     ready: Option<oneshot::Receiver<Stamp>>,
+    /// Fires if the child reports that a hardware key is waiting for touch.
+    touch: Option<oneshot::Receiver<()>>,
+    /// Resolves when any hardware key challenge finishes (carrying the resolved serial, if any).
+    challenge_ready: Option<oneshot::Receiver<Option<u32>>>,
     stamp: Option<Stamp>,
+    serial: Option<u32>,
+    challenge_done: bool,
     stdout: Option<JoinHandle<std::io::Result<Zeroizing<Vec<u8>>>>>,
     stderr: Option<JoinHandle<Vec<u8>>>,
 }
 
 impl Opener {
-    /// Starts `exe open-db` and tells it which files to read. It is given no credential here:
-    /// that is [`decrypt`](Self::decrypt), after the files are read. The daemon passes
-    /// `/proc/self/exe`; tests pass the built binary.
-    pub async fn spawn(exe: &Path, path: &Path, keyfile: Option<&Path>) -> Result<Opener, VaultError> {
+    /// Starts `exe open-db` and tells it which files (and optional hardware key) to use. It is
+    /// given no credential here: that is [`decrypt`](Self::decrypt), after the files are read
+    /// and any hardware key challenge finishes.
+    pub async fn spawn(
+        exe: &Path,
+        path: &Path,
+        keyfile: Option<&Path>,
+        hwkey: Option<HwKeySpec>,
+        may_block: bool,
+    ) -> Result<Opener, VaultError> {
         let failed = |e: std::io::Error| VaultError::Io(format!("Cannot start the database helper: {e}"));
         let mut child = Command::new(exe)
             .arg0("omakeepickd")
@@ -371,24 +497,59 @@ impl Opener {
         let mut stdin = child.stdin.take().expect("piped");
         let mut out = child.stdout.take().expect("piped");
         let err = child.stderr.take().expect("piped");
-        let (files_read, ready) = oneshot::channel();
+        let (files_tx, ready) = oneshot::channel();
+        let (touch_tx, touch) = oneshot::channel();
+        let (challenge_tx, challenge_ready) = oneshot::channel();
         // Both pipes are drained while waiting, so a large database cannot fill one and stall.
         let stdout = tokio::spawn(async move {
-            let mut stamp = [0u8; Stamp::BYTES];
-            out.read_exact(&mut stamp).await?;
-            let _ = files_read.send(Stamp::from_bytes(&stamp));
-            // The hand-over says how long it is, so its buffer never has to grow: growing
-            // would leave copies of the credentials behind in freed memory.
-            let len = usize::try_from(out.read_u64_le().await?).map_err(std::io::Error::other)?;
-            if len > MAX_HANDOVER_BYTES {
-                // Not from our helper, which stops at the limit itself.
-                return Err(std::io::Error::other("the hand-over is longer than a helper makes it"));
+            let mut files_tx = Some(files_tx);
+            let mut touch_tx = Some(touch_tx);
+            let mut challenge_tx = Some(challenge_tx);
+            loop {
+                let tag = out.read_u8().await?;
+                match tag {
+                    TAG_FILES_READ => {
+                        let mut stamp = [0u8; Stamp::BYTES];
+                        out.read_exact(&mut stamp).await?;
+                        if let Some(tx) = files_tx.take() {
+                            let _ = tx.send(Stamp::from_bytes(&stamp));
+                        }
+                    }
+                    TAG_TOUCH_REQUIRED => {
+                        if let Some(tx) = touch_tx.take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                    TAG_CHALLENGE_READY => {
+                        let mut meta = [0u8; 5];
+                        out.read_exact(&mut meta).await?;
+                        let serial =
+                            (meta[0] != 0).then(|| u32::from_le_bytes([meta[1], meta[2], meta[3], meta[4]]));
+                        if let Some(tx) = challenge_tx.take() {
+                            let _ = tx.send(serial);
+                        }
+                    }
+                    TAG_HANDOVER => {
+                        // The hand-over says how long it is, so its buffer never has to grow:
+                        // growing would leave copies of the credentials behind in freed memory.
+                        let len = usize::try_from(out.read_u64_le().await?).map_err(std::io::Error::other)?;
+                        if len > MAX_HANDOVER_BYTES {
+                            // Not from our helper, which stops at the limit itself.
+                            return Err(std::io::Error::other(
+                                "the hand-over is longer than a helper makes it",
+                            ));
+                        }
+                        let mut sealed = Zeroizing::new(Vec::new());
+                        sealed.try_reserve_exact(len).map_err(std::io::Error::other)?;
+                        sealed.resize(len, 0);
+                        out.read_exact(&mut sealed).await?;
+                        return Ok(sealed);
+                    }
+                    other => {
+                        return Err(std::io::Error::other(format!("unexpected helper frame {other}")));
+                    }
+                }
             }
-            let mut sealed = Zeroizing::new(Vec::new());
-            sealed.try_reserve_exact(len).map_err(std::io::Error::other)?;
-            sealed.resize(len, 0);
-            out.read_exact(&mut sealed).await?;
-            Ok(sealed)
         });
         let stderr = tokio::spawn(async move {
             let mut buf = Vec::new();
@@ -398,13 +559,19 @@ impl Opener {
         let mut opener = Opener {
             child,
             stdin: None,
+            has_hwkey: hwkey.is_some(),
+            files_read: false,
             given: false,
             ready: Some(ready),
+            touch: Some(touch),
+            challenge_ready: Some(challenge_ready),
             stamp: None,
+            serial: None,
+            challenge_done: false,
             stdout: Some(stdout),
             stderr: Some(stderr),
         };
-        if let Err(e) = stdin.write_all(&encode_request(path, keyfile)).await {
+        if let Err(e) = stdin.write_all(&encode_request(path, keyfile, hwkey, may_block)).await {
             opener.kill().await;
             return Err(failed(e));
         }
@@ -420,7 +587,10 @@ impl Opener {
             let stamp = ready.await;
             self.ready = None;
             match stamp {
-                Ok(stamp) => self.stamp = Some(stamp),
+                Ok(stamp) => {
+                    self.stamp = Some(stamp);
+                    self.files_read = true;
+                }
                 // It ended without the stamp: it could not read a file, or refused the header.
                 Err(_) => return Err(self.failure().await),
             }
@@ -428,10 +598,49 @@ impl Opener {
         self.stamp.ok_or_else(|| VaultError::Io(INCOMPLETE.into()))
     }
 
+    /// Waits until the hardware key challenge completes (immediately if no hardware key was
+    /// requested), calling `on_touch` if the key starts waiting for physical touch.
+    pub async fn wait_challenge(&mut self, mut on_touch: impl FnMut()) -> Result<Option<u32>, VaultError> {
+        self.read().await?;
+        if self.challenge_done {
+            return Ok(self.serial);
+        }
+        let Some(challenge_ready) = self.challenge_ready.as_mut() else {
+            return Err(VaultError::Io(INCOMPLETE.into()));
+        };
+        let mut touch_rx = self.touch.take();
+        let outcome = loop {
+            if let Some(rx) = touch_rx.as_mut() {
+                tokio::select! {
+                    biased;
+                    res = &mut *challenge_ready => break res,
+                    touched = rx => {
+                        if touched.is_ok() {
+                            on_touch();
+                        }
+                        touch_rx = None;
+                    }
+                }
+            } else {
+                break challenge_ready.await;
+            }
+        };
+        self.challenge_ready = None;
+        match outcome {
+            Ok(serial) => {
+                self.serial = serial;
+                self.challenge_done = true;
+                Ok(serial)
+            }
+            Err(_) => Err(self.failure().await),
+        }
+    }
+
     /// Gives the child the credentials and waits for the database. Never before the files are
-    /// read: this waits for [`read`](Self::read) first if the caller has not.
+    /// read and any hardware key challenge is finished.
     pub async fn decrypt(&mut self, key: KeyMaterial) -> Result<Handover, VaultError> {
         self.read().await?;
+        self.wait_challenge(|| {}).await?;
         let Some(mut stdin) = self.stdin.take() else {
             return Err(VaultError::Io(INCOMPLETE.into()));
         };
@@ -496,27 +705,46 @@ impl Opener {
         })
     }
 
-    /// Kills the child right now. The returned future resolves once it is reaped, so its
-    /// memory is back with the kernel, and once whatever the daemon had read from it is wiped.
-    /// That is prompt unless the kernel cannot interrupt a file read the child is stuck in,
-    /// which is before it was given the credentials.
+    /// Kills the child right now. If it is waiting on a hardware key (past file reads, challenge
+    /// not finished, credentials not sent yet), sends `SIGTERM` first with a short grace period so
+    /// it can send the `0x8f` abort frame and reattach the kernel HID driver.
     pub fn kill(mut self) -> impl Future<Output = ()> + Send {
-        let _ = self.child.start_kill();
+        let try_abort = self.has_hwkey && !self.given && self.files_read && !self.challenge_done;
         self.stdin = None;
-        if let Some(reader) = &self.stdout {
-            reader.abort();
-        }
-        if let Some(reader) = &self.stderr {
-            reader.abort();
+        if !try_abort {
+            let _ = self.child.start_kill();
+            if let Some(reader) = &self.stdout {
+                reader.abort();
+            }
+            if let Some(reader) = &self.stderr {
+                reader.abort();
+            }
         }
         async move {
+            if try_abort {
+                if let Some(pid) = self.child.id() {
+                    unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+                }
+                if tokio::time::timeout(SIGTERM_ABORT_GRACE, self.child.wait()).await.is_err() {
+                    let _ = self.child.start_kill();
+                    let _ = self.child.wait().await;
+                }
+                if let Some(reader) = &self.stdout {
+                    reader.abort();
+                }
+                if let Some(reader) = &self.stderr {
+                    reader.abort();
+                }
+            }
             if let Some(reader) = self.stdout.take() {
                 let _ = reader.await;
             }
             if let Some(reader) = self.stderr.take() {
                 let _ = reader.await;
             }
-            let _ = self.child.wait().await;
+            if !try_abort {
+                let _ = self.child.wait().await;
+            }
         }
     }
 
@@ -541,14 +769,35 @@ mod tests {
         let path = PathBuf::from(OsString::from_vec(b"/v\xff/Secrets.kdbx".to_vec()));
         let keyfile = Path::new("/media/usb/key.keyx");
         // The credentials come later on the same pipe: reading the request must leave them be.
-        let mut stream = encode_request(&path, Some(keyfile));
+        let mut stream = encode_request(&path, Some(keyfile), None, false);
         stream.extend_from_slice(b"later");
         let mut input = &stream[..];
-        assert_eq!(read_request(&mut input).unwrap(), (path.clone(), Some(keyfile.to_path_buf())));
+        assert_eq!(
+            read_request(&mut input).unwrap(),
+            Request {
+                path: path.clone(),
+                keyfile: Some(keyfile.to_path_buf()),
+                hwkey: None,
+                may_block: false,
+            }
+        );
         assert_eq!(input, b"later");
 
-        let mut input = &encode_request(&path, None)[..];
-        assert_eq!(read_request(&mut input).unwrap(), (path, None));
+        let hw = HwKeySpec { serial: Some(12_345_678), slot: 2 };
+        let mut stream = encode_request(&path, None, Some(hw), true);
+        stream.extend_from_slice(b"pw");
+        let mut input = &stream[..];
+        assert_eq!(
+            read_request(&mut input).unwrap(),
+            Request { path: path.clone(), keyfile: None, hwkey: Some(hw), may_block: true }
+        );
+        assert_eq!(input, b"pw");
+
+        let mut input = &encode_request(&path, None, None, false)[..];
+        assert_eq!(
+            read_request(&mut input).unwrap(),
+            Request { path, keyfile: None, hwkey: None, may_block: false }
+        );
         assert!(read_request(&mut &[9, 0, 0, 0, 1][..]).is_err());
         assert!(read_request(&mut &u32::MAX.to_le_bytes()[..]).is_err());
     }
@@ -560,6 +809,10 @@ mod tests {
             VaultError::NotFound(PathBuf::from("/a/b.kdbx")),
             VaultError::BadCredentials,
             VaultError::Keyfile("k".into()),
+            VaultError::HwKeyNotFound("missing".into()),
+            VaultError::HwKeyTimeout("timed out".into()),
+            VaultError::HwKey("dev".into()),
+            VaultError::HwKeyWouldBlock,
             VaultError::Format("f".into()),
             VaultError::Io("i".into()),
         ] {

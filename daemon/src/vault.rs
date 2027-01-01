@@ -9,22 +9,30 @@ use std::sync::Arc;
 use keepass::db::{EntryId, EntryRef, GroupId, GroupRef, Times};
 use keepass::error::{DatabaseKeyError, DatabaseOpenError};
 use keepass::{Database, DatabaseKey};
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use crate::hwkey::{HMAC_LEN, HwKeySpec};
 use crate::quickunlock::QuickBlob;
 use crate::totp;
 
+pub use header::ChallengeKind;
+
 /// The credentials that open one database. Lives only in memory; an empty password means
-/// "no password component" (key-file-only databases), matching KeePassXC.
+/// "no password component" (key-file-only or hardware-key-only databases), matching KeePassXC.
+///
+/// The hardware key component stores only the slot/serial selector, never a cached HMAC
+/// response, so PIN quick-unlock always re-challenges the physical key.
 #[derive(Clone)]
 pub struct KeyMaterial {
     password: Option<Zeroizing<String>>,
     keyfile: Option<Zeroizing<Vec<u8>>>,
+    hwkey: Option<HwKeySpec>,
 }
 
 impl KeyMaterial {
     pub fn new(password: Zeroizing<String>, keyfile: Option<Zeroizing<Vec<u8>>>) -> Result<Self, VaultError> {
-        let key = KeyMaterial { keyfile, ..KeyMaterial::from_password(password) };
+        let key = KeyMaterial { keyfile, hwkey: None, ..KeyMaterial::from_password(password) };
         if key.is_empty() {
             return Err(VaultError::no_credentials());
         }
@@ -32,9 +40,9 @@ impl KeyMaterial {
     }
 
     /// The password alone, as the daemon holds it while the helper is still reading the key
-    /// file. Empty-handed if the password is empty and the key file is all there is.
+    /// file or talking to the hardware key.
     pub fn from_password(password: Zeroizing<String>) -> Self {
-        KeyMaterial { password: (!password.is_empty()).then_some(password), keyfile: None }
+        KeyMaterial { password: (!password.is_empty()).then_some(password), keyfile: None, hwkey: None }
     }
 
     /// Adds the contents of the key file.
@@ -42,9 +50,18 @@ impl KeyMaterial {
         KeyMaterial { keyfile: Some(keyfile), ..self }
     }
 
-    /// Neither a password nor a key file.
+    /// Sets the hardware key selector (slot and optional serial).
+    pub fn with_hwkey(self, hwkey: Option<HwKeySpec>) -> Self {
+        KeyMaterial { hwkey, ..self }
+    }
+
+    pub fn hwkey(&self) -> Option<HwKeySpec> {
+        self.hwkey
+    }
+
+    /// Neither a password, nor a key file, nor a hardware key.
     pub fn is_empty(&self) -> bool {
-        self.password.is_none() && self.keyfile.is_none()
+        self.password.is_none() && self.keyfile.is_none() && self.hwkey.is_none()
     }
 
     fn database_key(&self) -> Result<DatabaseKey, VaultError> {
@@ -59,23 +76,38 @@ impl KeyMaterial {
         Ok(key)
     }
 
-    /// `[flags][len32][password][len32][keyfile]`, used as the quick-unlock plaintext.
+    /// `[flags][len32][password][len32][keyfile]` followed (if `flags & 4 != 0`) by
+    /// `[slot: u8][has_serial: u8][serial: u32 LE]`. Used as the quick-unlock plaintext and on
+    /// the pipe to `open-db`.
     pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
         let password = self.password.as_ref().map(|p| p.as_bytes());
         let keyfile = self.keyfile.as_ref().map(|k| k.as_slice());
+        let extra = if self.hwkey.is_some() { 6 } else { 0 };
         let mut out = Zeroizing::new(Vec::with_capacity(
-            9 + password.map_or(0, <[u8]>::len) + keyfile.map_or(0, <[u8]>::len),
+            9 + password.map_or(0, <[u8]>::len) + keyfile.map_or(0, <[u8]>::len) + extra,
         ));
-        out.push(u8::from(password.is_some()) | (u8::from(keyfile.is_some()) << 1));
+        out.push(
+            u8::from(password.is_some())
+                | (u8::from(keyfile.is_some()) << 1)
+                | (u8::from(self.hwkey.is_some()) << 2),
+        );
         for part in [password.unwrap_or_default(), keyfile.unwrap_or_default()] {
             out.extend_from_slice(&(part.len() as u32).to_le_bytes());
             out.extend_from_slice(part);
+        }
+        if let Some(hw) = self.hwkey {
+            out.push(hw.slot);
+            out.push(u8::from(hw.serial.is_some()));
+            out.extend_from_slice(&hw.serial.unwrap_or(0).to_le_bytes());
         }
         out
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let (&flags, mut rest) = bytes.split_first()?;
+        if flags & !7 != 0 {
+            return None;
+        }
         let mut take = || -> Option<&[u8]> {
             let len = u32::from_le_bytes(rest.get(..4)?.try_into().ok()?) as usize;
             let part = rest.get(4..4 + len)?;
@@ -84,11 +116,28 @@ impl KeyMaterial {
         };
         let password = take()?;
         let keyfile = take()?;
+        let hwkey = if flags & 4 != 0 {
+            let slot = *rest.first()?;
+            if slot != 1 && slot != 2 {
+                return None;
+            }
+            let has_serial = *rest.get(1)?;
+            let serial_bytes: [u8; 4] = rest.get(2..6)?.try_into().ok()?;
+            let serial = (has_serial != 0).then_some(u32::from_le_bytes(serial_bytes));
+            rest = &rest[6..];
+            Some(HwKeySpec { serial, slot })
+        } else {
+            None
+        };
+        if !rest.is_empty() {
+            return None;
+        }
         Some(KeyMaterial {
             password: (flags & 1 != 0)
                 .then(|| String::from_utf8(password.to_vec()).ok().map(Zeroizing::new))
                 .flatten(),
             keyfile: (flags & 2 != 0).then(|| Zeroizing::new(keyfile.to_vec())),
+            hwkey,
         })
     }
 }
@@ -99,13 +148,19 @@ pub enum VaultError {
     NotFound(PathBuf),
     BadCredentials,
     Keyfile(String),
+    HwKeyNotFound(String),
+    HwKeyTimeout(String),
+    HwKey(String),
+    HwKeyWouldBlock,
     Format(String),
     Io(String),
 }
 
 impl VaultError {
     pub fn no_credentials() -> Self {
-        VaultError::BadRequest("Enter the master password or choose a key file".into())
+        VaultError::BadRequest(
+            "Enter the master password, choose a key file, or select a hardware key".into(),
+        )
     }
 
     pub fn code(&self) -> &'static str {
@@ -114,8 +169,23 @@ impl VaultError {
             VaultError::NotFound(_) => "not_found",
             VaultError::BadCredentials => "bad_credentials",
             VaultError::Keyfile(_) => "keyfile_error",
+            VaultError::HwKeyNotFound(_) => "hwkey_not_found",
+            VaultError::HwKeyTimeout(_) => "hwkey_timeout",
+            VaultError::HwKey(_) => "hwkey_error",
+            VaultError::HwKeyWouldBlock => "hwkey_would_block",
             VaultError::Format(_) => "format_error",
             VaultError::Io(_) => "failed",
+        }
+    }
+}
+
+impl From<crate::hwkey::HwKeyError> for VaultError {
+    fn from(err: crate::hwkey::HwKeyError) -> Self {
+        match err {
+            crate::hwkey::HwKeyError::NotFound(m) => VaultError::HwKeyNotFound(m),
+            crate::hwkey::HwKeyError::Timeout(m) => VaultError::HwKeyTimeout(m),
+            crate::hwkey::HwKeyError::WouldBlock => VaultError::HwKeyWouldBlock,
+            other => VaultError::HwKey(other.to_string()),
         }
     }
 }
@@ -126,8 +196,14 @@ impl fmt::Display for VaultError {
             VaultError::BadRequest(msg) => f.write_str(msg),
             // No paths in messages: they can end up on a notification's command line.
             VaultError::NotFound(_) => f.write_str("The file does not exist"),
-            VaultError::BadCredentials => f.write_str("Wrong password or key file (or the file is damaged)"),
+            VaultError::BadCredentials => {
+                f.write_str("Wrong password, key file or hardware key (or the file is damaged)")
+            }
             VaultError::Keyfile(msg) => write!(f, "Cannot use the key file: {msg}"),
+            VaultError::HwKeyNotFound(msg) | VaultError::HwKeyTimeout(msg) | VaultError::HwKey(msg) => {
+                f.write_str(msg)
+            }
+            VaultError::HwKeyWouldBlock => f.write_str("Hardware key requires touch"),
             VaultError::Format(msg) => write!(f, "Not a readable KeePass database: {msg}"),
             VaultError::Io(msg) => f.write_str(msg),
         }
@@ -245,6 +321,11 @@ pub fn check_header(data: &[u8]) -> Result<(), VaultError> {
     header::check(data)
 }
 
+/// Validates the header and extracts the challenge seed used for hardware key unlocking.
+pub fn check_and_extract_challenge(data: &[u8]) -> Result<ChallengeKind, VaultError> {
+    header::check_and_extract_challenge(data)
+}
+
 /// Takes out of `db` what the daemon has no use for: attachments (the files and their names),
 /// the earlier versions of entries (old passwords among them), custom icons and the list of
 /// deleted objects. The helper does this before it hands a database over, so none of it ever
@@ -288,8 +369,230 @@ pub fn strip(db: &mut Database) {
 
 /// Runs the KDF, so call it from a blocking thread.
 pub fn parse_database(data: &[u8], key: &KeyMaterial) -> Result<Database, VaultError> {
-    header::check(data)?;
-    Database::parse(data, key.database_key()?).map_err(map_open_error)
+    parse_database_with_response(data, key, None)
+}
+
+/// Extracts the raw key element from a key file buffer, matching `keepass` 0.17's
+/// `parse_keyfile` (XML v1/v2, 32-byte raw, 64-byte hex, or SHA-256 of bare file contents).
+pub fn parse_keyfile_element(buffer: &[u8]) -> Zeroizing<Vec<u8>> {
+    if let Some(elem) = parse_xml_keyfile_element(buffer) {
+        return elem;
+    }
+    if buffer.len() == 32 {
+        return Zeroizing::new(buffer.to_vec());
+    }
+    if buffer.len() == 64
+        && let Some(decoded) = decode_hex_bytes(buffer)
+    {
+        return decoded;
+    }
+    Zeroizing::new(Sha256::digest(buffer).to_vec())
+}
+
+fn decode_hex_bytes(bytes: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    let (pairs, remainder) = bytes.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let mut out = Zeroizing::new(Vec::with_capacity(pairs.len()));
+    for pair in pairs {
+        let s = std::str::from_utf8(pair).ok()?;
+        out.push(u8::from_str_radix(s, 16).ok()?);
+    }
+    Some(out)
+}
+
+fn unescape_xml_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp + 1..];
+        if let Some(semi) = rest.find(';') {
+            let ent = &rest[..semi];
+            match ent {
+                "lt" => out.push('<'),
+                "gt" => out.push('>'),
+                "amp" => out.push('&'),
+                "quot" => out.push('"'),
+                "apos" => out.push('\''),
+                _ => {
+                    out.push('&');
+                    out.push_str(ent);
+                    out.push(';');
+                }
+            }
+            rest = &rest[semi + 1..];
+        } else {
+            out.push('&');
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Minimal XML reader extracting `<KeyFile><Meta><Version>` and `<KeyFile><Key><Data>`,
+/// mirroring `keepass` 0.17's `parse_xml_keyfile`.
+fn parse_xml_keyfile_element(xml: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    let text = std::str::from_utf8(xml).ok()?;
+    let mut stack: Vec<&str> = Vec::new();
+    let mut version: Option<String> = None;
+    let mut data_val: Option<Zeroizing<String>> = None;
+    let mut rest = text;
+
+    while let Some(lt) = rest.find('<') {
+        let content = &rest[..lt];
+        if !content.is_empty() && !stack.is_empty() {
+            if stack == ["KeyFile", "Meta", "Version"] {
+                version = Some(unescape_xml_entities(content));
+            } else if stack == ["KeyFile", "Key", "Data"] {
+                let mut val = Zeroizing::new(unescape_xml_entities(content));
+                if let Some(prev) = data_val.take() {
+                    let mut combined = Zeroizing::new(String::with_capacity(prev.len() + val.len()));
+                    combined.push_str(&prev);
+                    combined.push_str(&val);
+                    val = combined;
+                }
+                data_val = Some(val);
+            }
+        }
+        rest = &rest[lt + 1..];
+        if let Some(after) = rest.strip_prefix("!--") {
+            rest = after.split_once("-->")?.1;
+        } else if let Some(after) = rest.strip_prefix('?') {
+            rest = after.split_once("?>")?.1;
+        } else if let Some(after) = rest.strip_prefix("![CDATA[") {
+            let (cdata, tail) = after.split_once("]]>")?;
+            if stack == ["KeyFile", "Key", "Data"] {
+                let mut val = Zeroizing::new(cdata.to_string());
+                if let Some(prev) = data_val.take() {
+                    let mut combined = Zeroizing::new(String::with_capacity(prev.len() + val.len()));
+                    combined.push_str(&prev);
+                    combined.push_str(&val);
+                    val = combined;
+                }
+                data_val = Some(val);
+            }
+            rest = tail;
+        } else {
+            let (tag, tail) = rest.split_once('>')?;
+            let tag = tag.trim();
+            if let Some(closing) = tag.strip_prefix('/') {
+                let name = closing.trim();
+                if stack.last().copied() == Some(name) {
+                    stack.pop();
+                } else {
+                    return None;
+                }
+            } else {
+                let self_closing = tag.ends_with('/');
+                let name = tag.trim_end_matches('/').split_whitespace().next().filter(|n| !n.is_empty())?;
+                if !self_closing {
+                    stack.push(name);
+                }
+            }
+            rest = tail;
+        }
+    }
+
+    let key_value = data_val?;
+    if version.as_deref() == Some("2.0") {
+        let mut trimmed = Zeroizing::new(String::with_capacity(key_value.len()));
+        for c in key_value.chars() {
+            if !matches!(c, ' ' | '\n' | '\t' | '\r') {
+                trimmed.push(c);
+            }
+        }
+        return if let Some(decoded) = decode_hex_bytes(trimmed.as_bytes()) {
+            Some(decoded)
+        } else {
+            Some(Zeroizing::new(key_value.as_bytes().to_vec()))
+        };
+    }
+
+    use base64::Engine as _;
+    if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(key_value.as_bytes()) {
+        Some(Zeroizing::new(decoded))
+    } else {
+        Some(Zeroizing::new(key_value.as_bytes().to_vec()))
+    }
+}
+
+fn synthetic_xml_keyfile_v2(raw: &[u8]) -> Zeroizing<Vec<u8>> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let prefix = b"<KeyFile><Meta><Version>2.0</Version></Meta><Key><Data>";
+    let suffix = b"</Data></Key></KeyFile>";
+    let mut out = Zeroizing::new(Vec::with_capacity(prefix.len() + raw.len() * 2 + suffix.len()));
+    out.extend_from_slice(prefix);
+    for &b in raw {
+        out.push(HEX[(b >> 4) as usize]);
+        out.push(HEX[(b & 0x0f) as usize]);
+    }
+    out.extend_from_slice(suffix);
+    out
+}
+
+/// Decrypts `data` using `key` and an optional 20-byte HMAC-SHA1 challenge response.
+/// Runs the KDF, so call it from a blocking thread.
+pub fn parse_database_with_response(
+    data: &[u8],
+    key: &KeyMaterial,
+    cr_response: Option<&Zeroizing<[u8; HMAC_LEN]>>,
+) -> Result<Database, VaultError> {
+    let challenge = header::check_and_extract_challenge(data)?;
+    let Some(response) = cr_response else {
+        return Database::parse(data, key.database_key()?).map_err(map_open_error);
+    };
+
+    let cr_hash = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(response.as_slice())));
+    match challenge {
+        ChallengeKind::Kdbx4(_) => {
+            // In KDBX 4, KeePassXC hashes `password_hash || keyfile_elem || SHA256(hmac)` as the
+            // composite key before KDF. Concatenating `keyfile_elem || cr_hash` into a synthetic
+            // v2.0 XML keyfile yields the identical SHA-256 input without modifying `keepass`.
+            let kf_elem = key.keyfile.as_deref().map(|k| parse_keyfile_element(k));
+            let mut combined =
+                Zeroizing::new(Vec::with_capacity(kf_elem.as_ref().map_or(0, |k| k.len()) + 32));
+            if let Some(kf) = &kf_elem {
+                combined.extend_from_slice(kf);
+            }
+            combined.extend_from_slice(cr_hash.as_ref());
+            let xml = synthetic_xml_keyfile_v2(&combined);
+            let mut db_key = DatabaseKey::new();
+            if let Some(password) = &key.password {
+                db_key = db_key.with_password(password);
+            }
+            db_key =
+                db_key.with_keyfile(&mut xml.as_slice()).map_err(|e| VaultError::Keyfile(e.to_string()))?;
+            Database::parse(data, db_key).map_err(map_open_error)
+        }
+        ChallengeKind::Kdbx3 { field_pos, field_len, .. } => {
+            // In KDBX 3.1, KeePassXC computes `SHA256(master_seed || SHA256(hmac) || transformed)`.
+            // Splicing `cr_hash` onto the end of header field 4 (`master_seed`) produces the exact
+            // same final key in `keepass`.
+            let new_len = u16::try_from(field_len + 32)
+                .map_err(|_| VaultError::Format("the header master seed is too long".into()))?;
+            let mut modified = Zeroizing::new(Vec::with_capacity(data.len() + 32));
+            let insert_at = field_pos + 3 + field_len;
+            modified.extend_from_slice(&data[..insert_at]);
+            modified[field_pos + 1..field_pos + 3].copy_from_slice(&new_len.to_le_bytes());
+            modified.extend_from_slice(cr_hash.as_ref());
+            modified.extend_from_slice(&data[insert_at..]);
+
+            let mut db_key = key.database_key()?;
+            if key.password.is_none() && key.keyfile.is_none() {
+                // Hardware-key-only KDBX 3.1: KeePassXC hashes an empty slice (`SHA256("")`).
+                let empty_xml = synthetic_xml_keyfile_v2(&[]);
+                db_key = db_key
+                    .with_keyfile(&mut empty_xml.as_slice())
+                    .map_err(|e| VaultError::Keyfile(e.to_string()))?;
+            }
+            Database::parse(&modified, db_key).map_err(map_open_error)
+        }
+    }
 }
 
 /// A sanity check of the KDBX outer header before the `keepass` crate sees it.
@@ -344,7 +647,18 @@ mod header {
         Ok(u64::from_le_bytes(data.get(at..at + 8).ok_or_else(damaged)?.try_into().expect("8 bytes")))
     }
 
+    /// Challenge material extracted from the KDBX outer header while validating it.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum ChallengeKind {
+        Kdbx4(Vec<u8>),
+        Kdbx3 { master_seed: Vec<u8>, field_pos: usize, field_len: usize },
+    }
+
     pub fn check(data: &[u8]) -> Result<(), VaultError> {
+        check_and_extract_challenge(data).map(drop)
+    }
+
+    pub fn check_and_extract_challenge(data: &[u8]) -> Result<ChallengeKind, VaultError> {
         // Not KDBX 3 or 4. The crate also reads the format of KeePass 1, whose header says
         // how long to derive as well and is not checked here; nothing but KDBX is let through.
         if data.get(..8) != Some(&KDBX_SIGNATURE[..]) {
@@ -357,7 +671,12 @@ mod header {
             _ => return Err(not_kdbx()),
         };
         let mut pos = 12;
+        let mut kdbx3_seed: Option<(Vec<u8>, usize, usize)> = None;
+        let mut kdbx4_kdf_seed: Option<Vec<u8>> = None;
+        let mut kdbx4_master_seed: Option<Vec<u8>> = None;
+        let mut kdbx4_legacy_aes = false;
         loop {
+            let field_pos = pos;
             let kind = *data.get(pos).ok_or_else(damaged)?;
             let len = if length_bytes == 2 {
                 u16::from_le_bytes(
@@ -371,9 +690,29 @@ mod header {
             let field = data.get(start..end).ok_or_else(damaged)?;
             pos = end;
             match (major, kind) {
-                (_, 0) => return Ok(()),
+                (_, 0) => {
+                    return match major {
+                        3 => {
+                            let (master_seed, field_pos, field_len) = kdbx3_seed.ok_or_else(damaged)?;
+                            Ok(ChallengeKind::Kdbx3 { master_seed, field_pos, field_len })
+                        }
+                        4 => {
+                            let seed = if kdbx4_legacy_aes {
+                                kdbx4_master_seed.or(kdbx4_kdf_seed)
+                            } else {
+                                kdbx4_kdf_seed
+                            }
+                            .unwrap_or_default();
+                            Ok(ChallengeKind::Kdbx4(seed))
+                        }
+                        _ => Err(not_kdbx()),
+                    };
+                }
                 // Compression flags and (KDBX 3) the inner stream id are read as u32.
                 (_, 3) | (3, 10) if field.len() < 4 => return Err(damaged()),
+                // KDBX 3/4: master seed.
+                (3, 4) => kdbx3_seed = Some((field.to_vec(), field_pos, len)),
+                (4, 4) => kdbx4_master_seed = Some(field.to_vec()),
                 // KDBX 3: transform rounds.
                 (3, 6) => {
                     if u64_at(field, 0)? > MAX_AES_ROUNDS {
@@ -382,7 +721,18 @@ mod header {
                 }
                 // KDBX 4: KDF parameters and public custom data are variant dictionaries.
                 // Should the field come twice, each has to pass, whichever the crate goes by.
-                (4, 11) => check_kdf(&variant_dictionary(field)?)?,
+                (4, 11) => {
+                    let params = variant_dictionary(field)?;
+                    check_kdf(&params)?;
+                    if let Some(Value::Bytes(uuid)) =
+                        params.iter().find(|(k, _)| k == "$UUID").map(|(_, v)| v)
+                    {
+                        kdbx4_legacy_aes = uuid[..] == AES_KDF;
+                    }
+                    if let Some(Value::Bytes(seed)) = params.iter().find(|(k, _)| k == "S").map(|(_, v)| v) {
+                        kdbx4_kdf_seed = Some(seed.clone());
+                    }
+                }
                 (4, 12) => {
                     variant_dictionary(field)?;
                 }
@@ -924,6 +1274,7 @@ pub fn autotype_sequence(db: &Database, entry: &EntryRef<'_>, default: &str) -> 
 pub struct OpenDb {
     pub path: PathBuf,
     pub keyfile: Option<PathBuf>,
+    pub hwkey: Option<HwKeySpec>,
     pub key: KeyMaterial,
     pub quick: Option<QuickBlob>,
     pub db: Database,
@@ -941,18 +1292,20 @@ impl OpenDb {
         db: Database,
     ) -> Self {
         let index = Index::build(&db);
-        OpenDb::with_index(path, keyfile, key, quick, db, index)
+        let hwkey = key.hwkey();
+        OpenDb::with_index(path, keyfile, hwkey, key, quick, db, index)
     }
 
     pub fn with_index(
         path: PathBuf,
         keyfile: Option<PathBuf>,
+        hwkey: Option<HwKeySpec>,
         key: KeyMaterial,
         quick: Option<QuickBlob>,
         db: Database,
         index: Index,
     ) -> Self {
-        OpenDb { path, keyfile, key, quick, db, index }
+        OpenDb { path, keyfile, hwkey, key, quick, db, index }
     }
 
     /// `index` is the index of `db`.
@@ -987,6 +1340,26 @@ mod tests {
         let back = KeyMaterial::from_bytes(&only_file.to_bytes()).unwrap();
         assert!(back.password.is_none());
         assert!(KeyMaterial::from_bytes(&[3, 1, 0]).is_none());
+
+        let with_hw = KeyMaterial::new(Zeroizing::new("pw".into()), None)
+            .unwrap()
+            .with_hwkey(Some(HwKeySpec { serial: Some(12_345_678), slot: 2 }));
+        let back = KeyMaterial::from_bytes(&with_hw.to_bytes()).unwrap();
+        assert_eq!(back.hwkey(), Some(HwKeySpec { serial: Some(12_345_678), slot: 2 }));
+
+        let hw_only = KeyMaterial::from_password(Zeroizing::new(String::new()))
+            .with_hwkey(Some(HwKeySpec { serial: None, slot: 1 }));
+        assert!(!hw_only.is_empty());
+        let back = KeyMaterial::from_bytes(&hw_only.to_bytes()).unwrap();
+        assert!(back.password.is_none());
+        assert_eq!(back.hwkey(), Some(HwKeySpec { serial: None, slot: 1 }));
+
+        let mut bad_flags = hw_only.to_bytes();
+        bad_flags[0] |= 0x08;
+        assert!(KeyMaterial::from_bytes(&bad_flags).is_none());
+        let mut trailing = hw_only.to_bytes();
+        trailing.push(0);
+        assert!(KeyMaterial::from_bytes(&trailing).is_none());
     }
 
     #[test]

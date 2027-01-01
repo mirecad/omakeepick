@@ -7,6 +7,7 @@ pub mod clipboard;
 pub mod config;
 pub mod daemon;
 pub mod harden;
+pub mod hwkey;
 pub mod inflight;
 pub mod locker;
 pub mod memory;

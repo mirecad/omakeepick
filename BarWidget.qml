@@ -50,7 +50,8 @@ Panel {
         target.openPicker(JSON.stringify({
           unlock: true,
           db: String(reply.path),
-          keyfile: reply.keyfile ? String(reply.keyfile) : ""
+          keyfile: reply.keyfile ? String(reply.keyfile) : "",
+          hardwareKey: reply.hardwareKey || null
         }))
       }
       else if (reply.error !== "cancelled") {

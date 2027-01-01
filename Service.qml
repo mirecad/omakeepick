@@ -43,10 +43,12 @@ Item {
   readonly property var daemonState: _state
   readonly property string phase: _state.phase
   readonly property bool busy: _state.busy
+  readonly property bool touchRequired: _state.touchRequired
   readonly property bool quickUnlock: _state.quickUnlock
   readonly property int pinAttemptsLeft: _state.pinAttemptsLeft
   readonly property string db: _state.db
   readonly property string keyfile: _state.keyfile
+  readonly property var hardwareKey: _state.hardwareKey
   readonly property string dbName: _state.dbName
   readonly property int entryCount: _state.entryCount
   readonly property double lockAt: _state.lockAt
@@ -139,13 +141,18 @@ Item {
 
   // The password and PIN live only in this argument list and the one-shot
   // JSON line built from it; both are dropped when this returns.
-  function unlock(dbPath, keyfilePath, password, pin, callback) {
+  function unlock(dbPath, keyfilePath, hardwareKey, password, pin, callback) {
     return request("unlock", {
       db: String(dbPath || ""),
       keyfile: keyfilePath ? String(keyfilePath) : null,
+      hardwareKey: Model.normalizeHardwareKey(hardwareKey),
       password: String(password || ""),
       pin: pin ? String(pin) : null
     }, callback, 0)
+  }
+
+  function listHardwareKeys(callback) {
+    return request("listHardwareKeys", {}, callback, 10000)
   }
 
   function quickUnlockWith(pin, callback) {

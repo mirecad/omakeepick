@@ -79,10 +79,14 @@ The first time, the picker shows an unlock card:
 
 - **Database:** click it or press **Ctrl+O** to choose the `.kdbx` file.
 - **Key file:** optional. Click it or press **Ctrl+K**.
+- **Hardware key:** optional (YubiKey, OnlyKey or Nitrokey HMAC-SHA1 challenge-response).
+  Click it or press **Ctrl+Y** to select a slot, and **Ctrl+R** to rescan.
 - **Master password.**
-- **PIN:** optional, at least 4 characters. It enables quick unlock for this session.
+- **PIN:** optional, at least 4 characters. It enables quick unlock for this session (always
+  requiring the hardware key as well if one is used).
 
-Enter unlocks, and Tab moves between the fields. Both paths are remembered for next time.
+Enter unlocks, and Tab moves between the fields. The database, key file and hardware key
+selector are remembered for next time.
 
 Once the database is open, the picker searches it. The main keys are listed at the bottom of
 the picker:
@@ -270,15 +274,19 @@ TOTP works with KeePassXC's `otp` field (`otpauth://` URIs, including Steam), Ke
   clipboard value, and ends a copy or auto-type that was running. Live secrets are wiped where the code holds them; memory that the parser
   library freed on its own while the database was open is not scrubbed, which on Omarchy
   matters little because swap, and so a hibernation image, is inside the encrypted disk.
-- **Not stored anywhere:** passwords or PINs. `~/.local/state/omakeepick/state.json` holds
-  only the last database and key-file paths, plus per-entry use counts (by UUID) for ranking.
+- **Not stored anywhere:** passwords, PINs or hardware key responses.
+  `~/.local/state/omakeepick/state.json` holds only the last database, key-file paths,
+  hardware key selector (serial and slot), plus per-entry use counts (by UUID) for ranking.
 
 Found a vulnerability? Please report it privately, as described in [SECURITY.md](SECURITY.md).
 
 ## Limitations
 
-- KDBX 3.1 and 4.x with a password and/or a key file are supported (XML v1/v2, 32/64-byte and
-  arbitrary key files). YubiKey challenge-response is not supported yet. Files in the format
+- KDBX 3.1 and 4.x with a password, a key file (XML v1/v2, 32/64-byte and arbitrary key files)
+  and/or a KeePassXC HMAC-SHA1 challenge-response hardware key (YubiKey, OnlyKey, Nitrokey over
+  USB HID OTP, plus optional PC/SC for NFC readers and CCID-only YubiKeys when `libpcsclite.so.1`
+  and `pcscd` are installed) are supported. On Linux, OTP-only keys without FIDO/CCID interfaces
+  may need a udev `uaccess` rule so your user can open the USB device node. Files in the format
   of KeePass 1 (`.kdb`) are refused.
 - Screen-lock detection asks Omarchy's lock screen every 10 seconds, so a very short lock may
   not lock the database. Suspend and `loginctl lock-session` are detected instantly.
@@ -309,6 +317,11 @@ One test is run by hand, because it hangs a file system on purpose:
 `daemon/tests/manual/hung-mount.py path/to/omakeepickd` mounts a small FUSE file system that
 stops answering (it needs `fusermount3`, not root) and shows what a suspend lock does to an
 unlock whose key file or database is stuck on it.
+
+Another test boots an isolated KVM/QEMU VM with a USB/IP virtual YubiKey (`virtual-yubikey.py`)
+to verify real Linux `usbfs`/`nusb` transfers and `keepassxc-cli` interoperability without
+touching any physical hardware key:
+`daemon/tests/manual/hwkey-vm.py path/to/omakeepickd` (needs `qemu-system-x86_64`, or rootless `podman`, and `/dev/kvm`).
 
 **Releasing:**
 

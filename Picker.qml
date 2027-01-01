@@ -43,10 +43,16 @@ Item {
   property bool cursorActive: true
   property var entries: []
 
-  // Unlock card. Paths are not secret; they are pre-filled from the daemon's
-  // last-used database and replaced by whatever the user picks.
+  // Unlock card. Paths and hardware key selectors are not secret; they are pre-filled from
+  // the daemon's last-used database and replaced by whatever the user picks.
   property string draftDb: ""
   property string draftKeyfile: ""
+  property var draftHardwareKey: null
+  property var detectedHardwareKeys: []
+  property bool scanningHardwareKeys: false
+  property bool hwKeyPermissionDenied: false
+  property bool hwKeyMenuOpen: false
+  property int hwKeyScanSerial: 0
   property bool draftPicked: false
   property bool unlockRequested: false
   property bool useMasterPassword: false
@@ -61,6 +67,7 @@ Item {
   readonly property bool connected: keepass ? keepass.connected : false
   readonly property string phase: keepass ? keepass.phase : "closed"
   readonly property bool unlocking: submitting || (keepass ? keepass.busy : false)
+  readonly property bool touchRequired: keepass ? keepass.touchRequired : false
   readonly property string view: Model.pickerView(connected, phase, keepass ? keepass.quickUnlock : false, unlockRequested, useMasterPassword)
   readonly property string draftName: draftDb ? Model.baseName(draftDb).replace(/\.kdbx$/i, "") : ""
   readonly property string headerNote: flashText !== ""
@@ -125,6 +132,7 @@ Item {
     root.useMasterPassword = false
     root.submitting = false
     root.unlockAccepted = false
+    root.hwKeyMenuOpen = false
     root.clearSecrets()
 
     // `{"unlock":true,"db":"/path"}` opens the unlock card on that file, even
@@ -135,6 +143,7 @@ Item {
     if (requestedDb !== "") {
       root.draftDb = requestedDb
       root.draftKeyfile = typeof payload.keyfile === "string" ? payload.keyfile : ""
+      root.draftHardwareKey = Model.normalizeHardwareKey(payload.hardwareKey)
       root.draftPicked = true
     } else {
       root.draftPicked = false
@@ -149,6 +158,8 @@ Item {
       // Last time's results for another query would flash up for a frame.
       if (root.keepass.resultsQuery !== "") root.keepass.clearResults()
       root.keepass.searchNow("")
+    } else if (root.view === "unlock") {
+      root.refreshHardwareKeys(false)
     }
     root.rebuildDisplay()
     Qt.callLater(root.focusView)
@@ -186,6 +197,7 @@ Item {
   function prefillDrafts() {
     root.draftDb = root.keepass ? root.keepass.db : ""
     root.draftKeyfile = root.keepass ? root.keepass.keyfile : ""
+    root.draftHardwareKey = root.keepass ? Model.normalizeHardwareKey(root.keepass.hardwareKey) : null
   }
 
   function focusView() {
@@ -202,9 +214,19 @@ Item {
   onViewChanged: {
     if (!root.opened) return
     root.unlockError = ""
+    root.hwKeyMenuOpen = false
     if (root.view === "search" && root.keepass) root.keepass.searchNow(root.filterText)
-    else root.rebuildDisplay()
+    else {
+      root.rebuildDisplay()
+      if (root.view === "unlock") root.refreshHardwareKeys(false)
+    }
     Qt.callLater(root.focusView)
+  }
+
+  onTouchRequiredChanged: {
+    if (root.touchRequired && !root.opened && root.keepass) {
+      root.keepass.notify("OmaKeePick", "Touch your hardware key to unlock", "normal")
+    }
   }
 
   // The unlock reply and the state event that follows it can arrive in
@@ -228,6 +250,7 @@ Item {
       if (root.opened && root.view === "search" && root.keepass) root.keepass.searchNow(root.filterText)
     }
     function onKeyfileChanged() { if (!root.draftPicked) root.prefillDrafts() }
+    function onHardwareKeyChanged() { if (!root.draftPicked) root.prefillDrafts() }
   }
 
   // --------------------------------------------------------------- search
@@ -322,7 +345,8 @@ Item {
     if (command === "") return
     event.accepted = true
     if (command === "escape") {
-      root.dismiss()
+      if (root.view === "unlock" && root.hwKeyMenuOpen) root.hwKeyMenuOpen = false
+      else root.dismiss()
     } else if (command === "submit") {
       if (root.view === "pin") root.submitPin()
       else root.submitUnlock()
@@ -334,6 +358,10 @@ Item {
       root.pickFile("db")
     } else if (command === "pickKeyfile") {
       root.pickFile("keyfile")
+    } else if (command === "cycleHardwareKey") {
+      if (root.view === "unlock") root.cycleHardwareKey()
+    } else if (command === "refreshHardwareKeys") {
+      if (root.view === "unlock") root.refreshHardwareKeys(false)
     } else if (command === "clearField") {
       field.text = ""
     }
@@ -351,16 +379,17 @@ Item {
       root.failUnlock("Choose a database first · Ctrl+O")
       return
     }
-    if (passwordField.text.length === 0 && root.draftKeyfile === "") {
+    if (passwordField.text.length === 0 && root.draftKeyfile === "" && root.draftHardwareKey === null) {
       root.failUnlock("Enter the master password")
       return
     }
+    root.hwKeyMenuOpen = false
     root.submitting = true
     root.unlockError = ""
-    root.keepass.unlock(root.draftDb, root.draftKeyfile, passwordField.text, pinField.text, function(reply) {
+    root.keepass.unlock(root.draftDb, root.draftKeyfile, root.draftHardwareKey, passwordField.text, pinField.text, function(reply) {
       root.submitting = false
       if (!reply.ok) {
-        root.failUnlock(Model.errorText(reply))
+        root.failUnlock(Model.errorText(reply), Model.notificationErrorText(reply))
       } else if (root.phase === "unlocked") {
         root.finishUnlock()
       } else {
@@ -379,15 +408,18 @@ Item {
       root.submitting = false
       if (reply.ok) return
       if (reply.error === "no_quick_unlock") root.useMasterPassword = true
-      root.failUnlock(Model.errorText(reply))
+      root.failUnlock(Model.errorText(reply), Model.notificationErrorText(reply))
     })
     quickPinField.text = ""
   }
 
-  function failUnlock(message) {
-    // Closed mid-unlock: there is no card left to show it on.
+  function failUnlock(message, notificationMessage) {
+    // Closed mid-unlock: there is no card left to show it on. Notifications
+    // carry only the fixed text for the error code, never the daemon's
+    // free-form message.
     if (!root.opened) {
-      if (root.keepass && message) root.keepass.notify("OmaKeePick", message, "normal")
+      var note = notificationMessage !== undefined ? notificationMessage : message
+      if (root.keepass && note) root.keepass.notify("OmaKeePick", note, "normal")
       return
     }
     root.unlockError = message
@@ -411,8 +443,11 @@ Item {
         if (kind === "keyfile") {
           root.draftKeyfile = path
         } else {
-          // The daemon remembers which key file went with each database.
-          if (path !== root.draftDb) root.draftKeyfile = reply.keyfile ? String(reply.keyfile) : ""
+          // The daemon remembers which key file and hardware key went with each database.
+          if (path !== root.draftDb) {
+            root.draftKeyfile = reply.keyfile ? String(reply.keyfile) : ""
+            root.draftHardwareKey = Model.normalizeHardwareKey(reply.hardwareKey)
+          }
           root.draftDb = path
         }
         root.draftPicked = true
@@ -428,6 +463,62 @@ Item {
     root.draftKeyfile = ""
     root.draftPicked = true
     Qt.callLater(root.focusView)
+  }
+
+  function clearHardwareKey() {
+    root.draftHardwareKey = null
+    root.hwKeyMenuOpen = false
+    root.draftPicked = true
+    Qt.callLater(root.focusView)
+  }
+
+  function refreshHardwareKeys(autoSelectSingle) {
+    if (!root.keepass || !root.connected) return
+    var serial = ++root.hwKeyScanSerial
+    root.scanningHardwareKeys = true
+    root.keepass.listHardwareKeys(function(reply) {
+      if (serial !== root.hwKeyScanSerial) return
+      root.scanningHardwareKeys = false
+      if (!reply.ok) return
+      var keys = Model.normalizeDetectedKeys(reply.keys)
+      root.detectedHardwareKeys = keys
+      root.hwKeyPermissionDenied = reply.permissionDenied === true
+      if (keys.length <= 1) root.hwKeyMenuOpen = false
+      if (autoSelectSingle && root.draftHardwareKey === null && keys.length === 1) {
+        root.draftHardwareKey = { serial: keys[0].serial, slot: keys[0].slot }
+        root.draftPicked = true
+      }
+    })
+  }
+
+  function cycleHardwareKey() {
+    if (root.unlocking) return
+    if (root.detectedHardwareKeys.length === 0) {
+      root.refreshHardwareKeys(true)
+      return
+    }
+    root.draftHardwareKey = Model.nextHardwareKey(root.draftHardwareKey, root.detectedHardwareKeys)
+    root.unlockError = ""
+    root.hwKeyMenuOpen = false
+    root.draftPicked = true
+    Qt.callLater(root.focusView)
+  }
+
+  function clickHardwareKey() {
+    if (root.unlocking) return
+    if (root.detectedHardwareKeys.length > 1) {
+      root.hwKeyMenuOpen = !root.hwKeyMenuOpen
+    } else if (root.detectedHardwareKeys.length === 1) {
+      var only = root.detectedHardwareKeys[0]
+      root.draftHardwareKey = Model.sameHardwareKey(root.draftHardwareKey, only)
+        ? null
+        : { serial: only.serial, slot: only.slot }
+      root.unlockError = ""
+      root.draftPicked = true
+      Qt.callLater(root.focusView)
+    } else {
+      root.refreshHardwareKeys(true)
+    }
   }
 
   ListModel { id: displayModel }
@@ -505,7 +596,8 @@ Item {
           if (root.view === "search") {
             root.handleSearchKey(event)
           } else if (event.key === Qt.Key_Escape) {
-            root.dismiss()
+            if (root.view === "unlock" && root.hwKeyMenuOpen) root.hwKeyMenuOpen = false
+            else root.dismiss()
             event.accepted = true
           }
         }
@@ -768,13 +860,95 @@ Item {
           onCleared: root.clearKeyfile()
         }
 
+        HardwareKeyPicker {
+          width: parent.width
+          height: passwordField.implicitHeight
+        }
+
+        Text {
+          readonly property string mismatchHint: Model.hardwareKeyMismatchHint(
+            root.draftHardwareKey,
+            root.detectedHardwareKeys,
+            root.scanningHardwareKeys
+          )
+          width: parent.width
+          visible: mismatchHint !== "" && !root.hwKeyMenuOpen
+          textFormat: Text.PlainText
+          text: mismatchHint
+          color: root.errorColor
+          opacity: mismatchMouse.containsMouse ? 1 : 0.85
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.WordWrap
+
+          MouseArea {
+            id: mismatchMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: root.clickHardwareKey()
+          }
+        }
+
+        Column {
+          width: parent.width
+          visible: root.hwKeyMenuOpen && root.detectedHardwareKeys.length > 1
+          spacing: Style.space(4)
+
+          Repeater {
+            model: root.detectedHardwareKeys
+
+            delegate: BorderSurface {
+              id: hardwareKeyOption
+              required property var modelData
+
+              readonly property bool active: Model.sameHardwareKey(root.draftHardwareKey, modelData)
+              readonly property bool hot: hardwareKeyOptionMouse.containsMouse
+
+              width: parent.width
+              height: Math.max(Style.space(32), passwordField.implicitHeight - Style.space(4))
+              radius: Style.cornerRadius
+              color: hardwareKeyOption.active ? root.selectedBackground : Style.controlFill(false, hardwareKeyOption.hot, root.foreground, root.accent)
+              borderSpec: hardwareKeyOption.active ? root.selectedBorderSpec : Border.controlSpec(hardwareKeyOption.hot ? "hover-cursor" : "normal", root.foreground, root.accent)
+
+              Text {
+                textFormat: Text.PlainText
+                anchors.left: parent.left
+                anchors.leftMargin: Style.spacing.controlPaddingX + Style.space(22)
+                anchors.right: parent.right
+                anchors.rightMargin: Style.spacing.controlPaddingX
+                anchors.verticalCenter: parent.verticalCenter
+                text: Model.detectedKeyText(hardwareKeyOption.modelData)
+                color: hardwareKeyOption.active ? root.selectedText : root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+                elide: Text.ElideRight
+              }
+
+              MouseArea {
+                id: hardwareKeyOptionMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: {
+                  root.draftHardwareKey = { serial: hardwareKeyOption.modelData.serial, slot: hardwareKeyOption.modelData.slot }
+                  root.unlockError = ""
+                  root.hwKeyMenuOpen = false
+                  root.draftPicked = true
+                  Qt.callLater(root.focusView)
+                }
+              }
+            }
+          }
+        }
+
         TextField {
           id: passwordField
           width: parent.width
           password: true
           foreground: root.foreground
           font.family: root.fontFamily
-          placeholderText: root.unlocking ? "Unlocking…" : "Master password"
+          placeholderText: root.touchRequired ? "Touch your hardware key…" : (root.unlocking ? "Unlocking…" : "Master password")
           readOnly: root.unlocking
           Keys.onPressed: function(event) { root.handleFormKey(event, passwordField) }
           onTextChanged: if (text.length > 0) root.unlockError = ""
@@ -795,6 +969,7 @@ Item {
           width: parent.width
           error: root.unlockError
           busy: root.unlocking
+          touchRequired: root.touchRequired
           hint: "Enter unlocks · Tab switches fields"
         }
       }
@@ -824,7 +999,7 @@ Item {
           password: true
           foreground: root.foreground
           font.family: root.fontFamily
-          placeholderText: root.unlocking ? "Unlocking…" : Model.pinPlaceholder(root.keepass ? root.keepass.pinAttemptsLeft : 0)
+          placeholderText: root.touchRequired ? "Touch your hardware key…" : (root.unlocking ? "Unlocking…" : Model.pinPlaceholder(root.keepass ? root.keepass.pinAttemptsLeft : 0))
           readOnly: root.unlocking
           Keys.onPressed: function(event) { root.handleFormKey(event, quickPinField) }
           onTextChanged: if (text.length > 0) root.unlockError = ""
@@ -842,6 +1017,7 @@ Item {
             anchors.verticalCenter: parent.verticalCenter
             error: root.unlockError
             busy: root.unlocking
+            touchRequired: root.touchRequired
             hint: ""
           }
 
@@ -1061,20 +1237,127 @@ Item {
     }
   }
 
-  // The line under a form: an error in the urgent colour, "Unlocking…"
-  // while the key derivation runs, otherwise a dim hint.
+  // A hardware key selector matching PathPicker's surface, with refresh and clear controls.
+  component HardwareKeyPicker: BorderSurface {
+    id: picker
+
+    readonly property bool hot: pickerMouse.containsMouse
+    readonly property var controlBorderSpec: Border.controlSpec(hot ? "hover-cursor" : "normal", root.foreground, root.accent)
+    readonly property bool hasSelection: root.draftHardwareKey !== null
+    readonly property bool missing: hasSelection && !root.scanningHardwareKeys && Model.findDetectedHardwareKey(root.draftHardwareKey, root.detectedHardwareKeys) === null
+
+    color: Style.controlFill(false, hot, root.foreground, root.accent)
+    borderSpec: controlBorderSpec
+    radius: Style.cornerRadius
+
+    MouseArea {
+      id: pickerMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      enabled: !root.unlocking
+      onClicked: root.clickHardwareKey()
+    }
+
+    Text {
+      id: pickerIcon
+      textFormat: Text.PlainText
+      anchors.left: parent.left
+      anchors.leftMargin: Style.spacing.controlPaddingX + Border.left(picker.controlBorderSpec)
+      anchors.verticalCenter: parent.verticalCenter
+      text: "󰯄"
+      color: picker.missing ? root.errorColor : root.foreground
+      opacity: picker.hasSelection ? 0.85 : 0.58
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.icon
+    }
+
+    Text {
+      textFormat: Text.PlainText
+      anchors.left: pickerIcon.right
+      anchors.leftMargin: Style.space(8)
+      anchors.right: pickerTrail.left
+      anchors.rightMargin: Style.space(8)
+      anchors.verticalCenter: parent.verticalCenter
+      text: Model.hardwareKeyLabel(root.draftHardwareKey, root.detectedHardwareKeys, root.hwKeyPermissionDenied, root.scanningHardwareKeys)
+      color: picker.missing ? root.errorColor : root.foreground
+      opacity: picker.hasSelection ? 1 : 0.58
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.body
+      elide: Text.ElideRight
+    }
+
+    Row {
+      id: pickerTrail
+      anchors.right: parent.right
+      anchors.rightMargin: Style.space(4) + Border.right(picker.controlBorderSpec)
+      anchors.verticalCenter: parent.verticalCenter
+      spacing: Style.space(4)
+
+      Text {
+        textFormat: Text.PlainText
+        anchors.verticalCenter: parent.verticalCenter
+        text: "Ctrl+Y"
+        color: root.foreground
+        opacity: 0.4
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        rightPadding: Style.space(2)
+      }
+
+      PanelActionButton {
+        id: refreshButton
+        anchors.verticalCenter: parent.verticalCenter
+        size: Math.max(Style.space(20), picker.height - Style.space(8))
+        iconText: "󰑐"
+        tooltipText: "Scan hardware keys (Ctrl+R)"
+        foreground: root.foreground
+        fontFamily: root.fontFamily
+        fontSize: Style.font.iconSmall
+        enabled: !root.unlocking && !root.scanningHardwareKeys
+        onClicked: root.refreshHardwareKeys(false)
+
+        RotationAnimation on rotation {
+          from: 0
+          to: 360
+          duration: 900
+          loops: Animation.Infinite
+          running: root.scanningHardwareKeys && root.opened
+          onRunningChanged: if (!running) refreshButton.rotation = 0
+        }
+      }
+
+      PanelActionButton {
+        anchors.verticalCenter: parent.verticalCenter
+        visible: picker.hasSelection
+        size: Math.max(Style.space(20), picker.height - Style.space(8))
+        iconText: "󰅖"
+        tooltipText: "Remove hardware key"
+        foreground: root.foreground
+        fontFamily: root.fontFamily
+        fontSize: Style.font.iconSmall
+        onClicked: root.clearHardwareKey()
+      }
+    }
+  }
+
+  // The line under a form: an error in the urgent colour, "Touch your hardware key…" when
+  // waiting for physical confirmation, "Unlocking…" while the key derivation runs, otherwise a
+  // dim hint.
   component StatusLine: Text {
     property string error: ""
     property bool busy: false
+    property bool touchRequired: false
     property string hint: ""
 
     textFormat: Text.PlainText
-    text: error !== "" ? error : (busy ? "Unlocking…" : hint)
+    text: error !== "" ? error : (touchRequired ? "Touch your hardware key…" : (busy ? "Unlocking…" : hint))
     visible: text !== ""
-    color: error !== "" ? root.errorColor : root.foreground
-    opacity: error !== "" ? 1 : 0.52
+    color: error !== "" ? root.errorColor : (touchRequired ? root.accent : root.foreground)
+    opacity: error !== "" || touchRequired ? 1 : 0.52
     font.family: root.fontFamily
     font.pixelSize: Style.font.bodySmall
-    elide: Text.ElideRight
+    wrapMode: error !== "" ? Text.WordWrap : Text.NoWrap
+    elide: error !== "" ? Text.ElideNone : Text.ElideRight
   }
 }
